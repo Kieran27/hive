@@ -43,6 +43,16 @@ pub async fn serve(daemon: Arc<Daemon>, listener: UnixListener) -> Result<()> {
             poller.refresh_all(n.is_multiple_of(3)).await;
         }
     });
+    // Coalesce agent activity into a few small updates a second.
+    let flusher = daemon.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            flusher.flush_activity();
+        }
+    });
     loop {
         tokio::select! {
             accept = listener.accept() => {

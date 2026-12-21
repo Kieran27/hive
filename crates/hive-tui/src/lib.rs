@@ -1,5 +1,6 @@
 //! The hive TUI: a thin client over the daemon.
 
+pub mod activity_panel;
 pub mod app;
 pub mod client;
 pub mod event_loop;

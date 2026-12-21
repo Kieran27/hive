@@ -285,6 +285,7 @@ pub const NAV_ACTIONS: &[(&str, &str)] = &[
     ("quit_stop_daemon", "Q"),
     ("reload", "ctrl+r"),
     ("source_control", "g"),
+    ("activity", "i"),
     ("new_project", "N"),
 ];
 

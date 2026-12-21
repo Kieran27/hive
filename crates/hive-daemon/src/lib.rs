@@ -1,5 +1,6 @@
 //! The hive daemon: owns PTYs, git worktrees, run targets and agent status.
 
+pub mod activity;
 pub mod commands;
 pub mod daemon;
 pub mod git;

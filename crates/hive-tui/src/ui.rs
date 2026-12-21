@@ -16,14 +16,14 @@ use tui_term::widget::{Cursor, PseudoTerminal};
 use crate::app::{App, Areas, Mode, Row, Tab};
 use crate::overlay::*;
 
-const ACCENT: Color = Color::Rgb(255, 183, 77);
-const DIM: Color = Color::Rgb(110, 110, 120);
-const GREEN: Color = Color::Rgb(120, 200, 120);
-const RED: Color = Color::Rgb(235, 100, 100);
-const BLUE: Color = Color::Rgb(110, 170, 255);
-const MAGENTA: Color = Color::Rgb(210, 130, 240);
-const SEL_BG: Color = Color::Rgb(45, 45, 60);
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(crate) const ACCENT: Color = Color::Rgb(255, 183, 77);
+pub(crate) const DIM: Color = Color::Rgb(110, 110, 120);
+pub(crate) const GREEN: Color = Color::Rgb(120, 200, 120);
+pub(crate) const RED: Color = Color::Rgb(235, 100, 100);
+pub(crate) const BLUE: Color = Color::Rgb(110, 170, 255);
+pub(crate) const MAGENTA: Color = Color::Rgb(210, 130, 240);
+pub(crate) const SEL_BG: Color = Color::Rgb(45, 45, 60);
+pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn status_span(status: Status, alive: bool, is_run: bool, tick: u64) -> Span<'static> {
     match status {
@@ -122,6 +122,24 @@ pub fn layout(app: &mut App, area: Rect) {
         .split(rows[0]);
     let sidebar = cols[0];
     let mut main = cols[1];
+    app.areas.main_full = main;
+    // Activity follows agent tabs; source control replaces it while open.
+    let agent_tab = app.activity_session().is_some();
+    let (act_rect, docked) = app.act.place(main, agent_tab && !app.git.visible);
+    match act_rect {
+        Some(r) => {
+            app.act.rect = r;
+            if docked {
+                main.width -= r.width;
+                app.act.overlay = false;
+            }
+        }
+        None => {
+            app.act.rect = Rect::default();
+            app.act.focused = false;
+            app.act.overlay = false;
+        }
+    }
     // Source-control panel on the right.
     if app.git.visible && main.width > 60 {
         let gw = (main.width / 3).clamp(30, 56);
@@ -174,6 +192,7 @@ pub fn layout(app: &mut App, area: Rect) {
         height: pane_outer.height.saturating_sub(2),
     };
     app.areas = Areas {
+        main_full: app.areas.main_full,
         sidebar,
         tree,
         header,
@@ -311,6 +330,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.git.rect.width > 0 {
         draw_git_panel(f, app);
     }
+    crate::activity_panel::draw(f, app);
     draw_status(f, app);
     if app.overlay.is_some() {
         draw_overlay(f, app, area);
@@ -1300,13 +1320,12 @@ fn draw_git_panel(f: &mut Frame, app: &mut App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
-        .title(Span::styled(
-            " source control ",
-            Style::default()
-                .fg(if focused { ACCENT } else { Color::Gray })
-                .add_modifier(Modifier::BOLD),
-        ));
+        .title(Line::from(crate::activity_panel::title_spans(
+            crate::activity_panel::PanelTab::Git,
+            focused,
+        )));
     f.render_widget(block, rect);
+    app.act.tab_hits = crate::activity_panel::title_hits(rect);
     let inner = Rect {
         x: rect.x + 1,
         y: rect.y + 1,

@@ -147,6 +147,10 @@ where
                 }
                 app.save_ui(false);
                 app.git_tick(false);
+                // Elapsed / "ago" clocks in the activity panel.
+                if app.activity_ticking() {
+                    app.dirty = true;
+                }
             }
         }
     }

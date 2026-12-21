@@ -25,5 +25,11 @@ cargo test
 - Daemon does the work; the TUI only renders and sends requests.
 - Changing `hive-core/src/protocol.rs`? Bump `PROTOCOL_VERSION`.
 - Keep key bindings in sync with the glossary in `hive-tui/src/help.rs`.
+- Agent activity: providers' hook payloads → `hive-daemon/src/activity.rs`
+  (one reducer for both providers) → `hive-core/src/activity.rs` types →
+  `hive-tui/src/activity_panel.rs`. Test with synthetic payloads only.
+- Testing from inside a hive session: `HIVE_SOCKET` and `HIVE_SESSION_ID`
+  point at the live daemon and win over `HIVE_HOME`. Unset them before
+  starting a test instance.
 - Check TUI changes headlessly:
   `printf 'wait 1500\ndump\n' | cargo run -q -p hive-tui --example drive -- 120 30 target/debug/hive`

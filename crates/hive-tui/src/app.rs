@@ -60,6 +60,8 @@ impl Tab {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Areas {
+    /// Everything right of the sidebar, before side panels take a share.
+    pub main_full: Rect,
     pub sidebar: Rect,
     pub tree: Rect,
     pub header: Rect,
@@ -78,6 +80,10 @@ struct UiState {
     vscode: Vec<String>,
     #[serde(default)]
     git_panel: bool,
+    #[serde(default)]
+    activity_hidden: Option<bool>,
+    #[serde(default)]
+    activity_width: Option<u16>,
 }
 
 pub struct App {
@@ -105,6 +111,9 @@ pub struct App {
     pub vscode_opened: HashSet<PathBuf>,
     /// The source-control panel on the right.
     pub git: crate::git_panel::GitPanel,
+    /// Agent activity per session (from the daemon) and its panel.
+    pub activity: HashMap<String, hive_core::activity::SessionActivity>,
+    pub act: crate::activity_panel::ActivityPanel,
     /// A just-created project's session should take the keyboard when it opens.
     enter_terminal_on_focus: bool,
     pub areas: Areas,
@@ -137,6 +146,8 @@ impl App {
         let (nav_remap, key_errors) = nav_remap(&global.keys.nav);
         let toast = (!key_errors.is_empty())
             .then(|| (ToastLevel::Error, key_errors.join("; "), Instant::now()));
+        let mut act = crate::activity_panel::ActivityPanel::new(global.ui.activity_width);
+        act.hidden = !global.ui.activity;
         Self {
             tx,
             global,
@@ -159,6 +170,8 @@ impl App {
             sidebar_width,
             vscode_opened: HashSet::new(),
             git: Default::default(),
+            activity: HashMap::new(),
+            act,
             enter_terminal_on_focus: false,
             areas: Areas::default(),
             pane_rects: vec![],
@@ -445,7 +458,13 @@ impl App {
                 projects,
                 sessions,
                 ui_state,
+                activity,
             } => {
+                // A reconnect replaces everything: no duplicated history.
+                self.activity = activity
+                    .into_iter()
+                    .map(|a| (a.session.clone(), a))
+                    .collect();
                 self.projects = projects;
                 for s in &sessions {
                     self.seen_status.insert(s.id.clone(), s.status);
@@ -473,7 +492,26 @@ impl App {
                     self.focus_session(&id);
                 }
             }
+            ServerEvent::ActivityUpsert {
+                mut activity,
+                appended,
+            } => {
+                // Only data changes here: never focus, mode or selection.
+                let mut history = self
+                    .activity
+                    .remove(&activity.session)
+                    .map(|a| a.history)
+                    .unwrap_or_default();
+                history.extend(appended);
+                let max = hive_core::activity::HISTORY_MAX;
+                if history.len() > max {
+                    history.drain(..history.len() - max);
+                }
+                activity.history = history;
+                self.activity.insert(activity.session.clone(), activity);
+            }
             ServerEvent::SessionRemoved { session } => {
+                self.activity.remove(&session);
                 self.sessions.retain(|s| s.id != session);
                 self.terms.remove(&session);
                 self.attached.remove(&session);
@@ -624,6 +662,15 @@ impl App {
             .collect();
         self.vscode_opened = st.vscode.iter().map(PathBuf::from).collect();
         self.git.visible = st.git_panel;
+        if let Some(h) = st.activity_hidden {
+            self.act.hidden = h;
+        }
+        if let Some(w) = st.activity_width {
+            self.act.width = w.clamp(
+                crate::activity_panel::MIN_WIDTH,
+                crate::activity_panel::MAX_WIDTH,
+            );
+        }
         if let Some(w) = st.sidebar_width {
             self.sidebar_width = w;
         }
@@ -647,6 +694,8 @@ impl App {
                 .collect(),
             sidebar_width: Some(self.sidebar_width),
             git_panel: self.git.visible,
+            activity_hidden: Some(self.act.hidden),
+            activity_width: Some(self.act.width),
             vscode: self
                 .vscode_opened
                 .iter()
@@ -1152,6 +1201,9 @@ impl App {
             .find(|(b, _)| matches_exact(&key, b))
             .map(|(_, to)| *to)
             .unwrap_or(key);
+        if self.act.focused && self.act.rect.width > 0 && self.activity_key(key) {
+            return;
+        }
         if self.git.visible && self.git.focused && self.git_key(key) {
             return;
         }
@@ -1166,6 +1218,7 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => self.move_sel(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_sel(-1),
             KeyCode::Char('g') => self.git_toggle(),
+            KeyCode::Char('i') => self.activity_toggle(),
             KeyCode::Home => self.sel = 0,
             KeyCode::Char('G') | KeyCode::End => self.sel = self.rows.len().saturating_sub(1),
             KeyCode::Char('l') | KeyCode::Right => self.set_expanded(true),
@@ -1407,11 +1460,20 @@ impl App {
             }
             _ => {}
         }
+        if self.panel_tab_click(ev.kind, pos) {
+            return;
+        }
+        if self.activity_mouse(ev.kind, ev.column, ev.row) {
+            return;
+        }
         if self.git_mouse(ev.kind, ev.column, ev.row) {
+            self.act.focused = false;
             return;
         }
         if matches!(ev.kind, MouseEventKind::Down(_)) {
             self.git.focused = false;
+            self.act.focused = false;
+            self.act.overlay = false;
         }
         // Terminal panes.
         if let Some((id, rect)) = self

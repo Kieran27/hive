@@ -17,6 +17,7 @@ tui-term = { workspace = true }
 vt100 = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
+unicode-width = "0.2"
 
 [dev-dependencies]
 portable-pty = { workspace = true }

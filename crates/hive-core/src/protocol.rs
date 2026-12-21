@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::activity::{ActivityEntry, SessionActivity};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientRequest {
     Hello {
@@ -243,11 +245,20 @@ pub enum ServerEvent {
         projects: Vec<ProjectInfo>,
         sessions: Vec<SessionInfo>,
         ui_state: Option<String>,
+        /// Agent activity per session, with bounded history.
+        #[serde(default)]
+        activity: Vec<SessionActivity>,
     },
     Projects(Vec<ProjectInfo>),
     SessionUpsert(SessionInfo),
     SessionRemoved {
         session: String,
+    },
+    /// A session's activity changed. `activity.history` is left empty;
+    /// `appended` holds only the entries added since the last update.
+    ActivityUpsert {
+        activity: SessionActivity,
+        appended: Vec<ActivityEntry>,
     },
     /// Replay: if `base_seq` matches the client's next seq, append; otherwise
     /// reset the client's emulator and feed `data`.

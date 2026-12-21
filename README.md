@@ -20,6 +20,7 @@ Run every git worktree from one terminal window. Each worktree gets its own Clau
 
 - **Left:** projects, with their worktrees and the packages inside each worktree. Status dots roll up from the agents: `⠹` working, `◐` waiting for you, `✓` done. `▶` means a dev server is running and `✗` means a process failed.
 - **Right:** one tab per session in the selected worktree. Run targets with several processes, such as a web app plus the API or micro-frontend it loads, share one tab split into panes.
+- **Activity (`i`):** next to an agent tab, a panel shows what the agent is doing, the subagents it delegated to, which finished or failed, when each was last seen working, and anything it needs from you. It reads the agents' own hook events. Nothing extra is sent to a model, and the panel never takes keys from the terminal. See [Activity panel](#activity-panel).
 - **Source control (`g`):** a panel on the right lists the worktree's changes as **Staged** and **Changes**. You can stage or unstage single files, view diffs, discard changes and commit only what's staged, so local tweaks stay out of the commit.
 - **Sessions survive quitting.** A background daemon owns every process. Quitting the TUI (`q`) leaves them running, and the next `hive` re-attaches with scrollback.
 
@@ -60,7 +61,8 @@ hive has two modes. **NAV** is for moving around hive. **TERM** sends every key 
 | `.` | jump to the next session that is waiting or done |
 | `/` | fuzzy-jump to any worktree or session |
 | `e` | open (or focus) the worktree's VS Code window; marks it `[vscode]` |
-| `g` | source-control panel (press again to hide) |
+| `i` | activity panel: show / focus / hide (an overlay on narrow screens) |
+| `g` | source-control panel (press again to hide; activity comes back) |
 | `n` · `S` · `D` | new worktree (with setup) · re-run setup · remove/prune worktree |
 | `N` | new project: creates the folder, `git init` and a first commit, adds it, and opens Claude (or Codex / a shell) ready to go |
 | `w` · `u` | close tab (kills it) · resume an ended agent / restart a shell |
@@ -69,6 +71,18 @@ hive has two modes. **NAV** is for moving around hive. **TERM** sends every key 
 | `<` `>` | sidebar width |
 | `ctrl+r` | reload config |
 | `q` · `Q` | quit (everything keeps running) · quit and stop the daemon |
+
+**In the activity panel:**
+
+| key | action |
+|---|---|
+| `j/k` | move between the main agent and its subagents |
+| `enter` (or click a selected row) | inspect: assignment, parent, timing, last tool, updates, result. `enter` again opens a larger view |
+| `space` | collapse / expand a subagent's own subagents |
+| `[` `]` | earlier / later turns of this session |
+| `o` | jump to the agent's terminal (answer it there) |
+| `<` `>` | panel width |
+| `g` · `i` · `esc` | source control instead · hide · back out one level |
 
 **In the source-control panel:**
 
@@ -102,6 +116,7 @@ args = []                          # e.g. ["--model", "opus"]
 [agents.codex]
 cmd = "codex"
 args = []
+# hooks = false                    # don't pass hive's activity hooks (default: when `codex features list` has hooks)
 
 [keys]
 unlock = "ctrl+q"                  # leave TERM mode
@@ -117,6 +132,8 @@ sidebar_width = 34
 desktop_notifications = false      # macOS notification when an agent finishes / needs you
 mouse = true
 logo = true                        # ⬢⬢⬢ after "hive" in the sidebar title
+activity = true                    # show the activity panel next to agent tabs (`i` toggles)
+activity_width = 44                # its width; it docks only if the terminal keeps 80 columns
 ```
 
 ### Per project: `<repo>/.hive.toml` or `~/.config/hive/projects/<repo-dir-name>.toml`
@@ -199,10 +216,38 @@ A fuller example is in [`examples/web-and-mobile-monorepo.toml`](examples/web-an
 
 ## Agents and status
 
-- **Claude Code** gets `--settings ~/.local/state/hive/claude-hooks.json`. That file adds hooks (`UserPromptSubmit`, `Stop`, `Notification`, `PermissionRequest`, …), and each hook calls `hive notify`. Nothing in your repo or `~/.claude` is modified.
-- **Codex** gets `-c notify=["…/hive","notify",…]` for that launch only. `~/.codex/config.toml` is untouched. Codex reports only "turn complete", so pressing Enter in a Codex pane marks it as working.
+- **Claude Code** gets `--settings ~/.local/state/hive/claude-hooks.json`. That file adds hooks (`UserPromptSubmit`, `PreToolUse`, `SubagentStart`, `SubagentStop`, `Stop`, `PermissionRequest`, …), and each hook calls `hive notify`. Nothing in your repo or `~/.claude` is modified.
+- **Codex** gets `-c notify=[…]` plus `-c hooks.<Event>=[…]` for that launch only. `~/.codex/config.toml` is untouched. Codex lists hooks passed this way as untrusted, so it asks once whether to trust hive's hooks. Until you do (or with a Codex that has no hooks), it reports only "turn complete", and pressing Enter in a Codex pane marks it as working.
 - **Tab titles:** the first prompt becomes the tab title.
+- **Tab titles** ignore Claude's own wake-up prompts (`<task-notification>`, `<agent-message>`) that report background work.
 - **Resume:** hive stores each agent's session id. If the daemon stops, those tabs come back as ended, and `u` resumes the conversation (`claude --resume <id>` / `codex resume <id>`).
+
+## Activity panel
+
+The panel follows the selected agent tab and its current turn. It answers four questions at a glance: what the main agent is doing or waiting for, which subagents finished, which are still active and when each was last seen, and whether a failure or a question needs you.
+
+```
+╭ Activity │ Git ─────────────────────────╮
+│claude · Add product filters             │
+│⠹ Waiting for 2 agents             12m34s│
+│No input needed                          │
+│Waiting for agents · 48s                 │
+│                                         │
+│SUBAGENTS                    3/5 complete│
+│2 running                                │
+│ ✓ API investigation bg             1m22s│
+│ ⠹ Regression review bg             3m04s│
+│   Reading filterState.ts · 12s ago      │
+│                                         │
+│RECENT ACTIVITY                          │
+│12:41 Mobile implementation finished     │
+╰─────────────────────────────────────────╯
+```
+
+- **Where it comes from.** Each agent runs with `HIVE_SESSION_ID` in its environment, so every hook event belongs to exactly one hive tab. Two agents in one worktree never share children. Hooks that fire inside a subagent carry its `agent_id`, so its tools and outcome are attributed to it. A subagent is never matched to a parent by folder, prompt text or timing.
+- **What it shows.** Lifecycle (`⠹` running, `✓` complete, `✗` failed, `⊘` cancelled, `?` unconfirmed), the latest tool as a short label ("Reading app.rs", "Verifying cargo test"), the in-progress plan item, how long ago it was last seen, and elapsed time (frozen when it ends). "Waiting for N agents" appears only when the agent is in a spawn or wait call. "Needs you" appears only for an explicit approval or input request, which also drives the sidebar's `◐` and `.`. Turn ends don't mark children done. A retry replaces the attempt it retries in the totals. A failed command followed by recovery is logged, not counted as a failure.
+- **What it keeps.** Short labels only: no reasoning, command output, environment values or transcripts. Commands are reduced to "program subcommand", escape sequences are stripped and lengths are capped. Each session keeps its current state plus the last 100 events in `hive.db`, deleted with the session. After a daemon restart, anything that was running shows as unconfirmed, never as done.
+- **Providers.** Claude Code reports everything above. Codex with hooks trusted reports the same lifecycle (`SubagentStart` / `SubagentStop`, tools, turns). Without them the panel says "Subagent details unavailable" and shows turns estimated from your input. `examples/activity-demo.sh` replays a synthetic, `[demo]`-labelled tree into a throwaway hive, for trying the panel without an agent.
 
 ## Migrating from portal-worktree-tui
 
@@ -254,7 +299,7 @@ hive stop <project> <worktree> <target>
 | state | `~/.local/state/hive/` (`hive.db`, `logs/daemon.log`, `workspaces/*.code-workspace`, `claude-hooks.json`) |
 | socket | `$XDG_RUNTIME_DIR/hive/daemon.sock` or `/tmp/hive-$UID/daemon.sock` |
 
-`HIVE_HOME=<dir>` moves all of these, which is handy for a test instance. `HIVE_SOCKET` moves just the socket.
+`HIVE_HOME=<dir>` moves all of these, which is handy for a test instance. `HIVE_SOCKET` moves just the socket, and it wins over `HIVE_HOME`. Inside a hive session it points at the live daemon, so unset it (and `HIVE_SESSION_ID`) before starting a test instance from there.
 
 ## Architecture
 

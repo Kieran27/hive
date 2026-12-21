@@ -16,7 +16,8 @@ pub fn interpret(agent: &str, event: &str, payload: &Value, current: Status) -> 
         agent_session,
         ..Default::default()
     };
-    if agent == "codex" {
+    if event == "notify" {
+        // Codex's legacy notify program: only turn completion.
         if payload.get("type").and_then(Value::as_str) == Some("agent-turn-complete") {
             u.status = Some(Status::Done);
             u.prompt = payload
@@ -28,16 +29,35 @@ pub fn interpret(agent: &str, event: &str, payload: &Value, current: Status) -> 
         }
         return u;
     }
+    // Inside a subagent: the session isn't "done" or "working" because of
+    // it. Only an explicit ask from the child needs you; its next step
+    // after one means the ask was answered.
+    if payload.get("agent_id").is_some_and(|v| !v.is_null()) {
+        u.status = match event {
+            "PermissionRequest" => Some(Status::Waiting),
+            "Notification" if needs_you(payload) => Some(Status::Waiting),
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "SubagentStop"
+                if current == Status::Waiting =>
+            {
+                Some(Status::Working)
+            }
+            _ => None,
+        };
+        return u;
+    }
     u.status = match event {
         "SessionStart" if current != Status::Working => Some(Status::Idle),
         "UserPromptSubmit" => {
+            // Claude's own wake-up after a background task isn't a prompt
+            // you typed: keep the title and resume prompt as they are.
             u.prompt = payload
                 .get("prompt")
                 .and_then(Value::as_str)
+                .filter(|p| crate::activity::wake_up(p).is_none())
                 .map(String::from);
             Some(Status::Working)
         }
-        "PostToolUse" => Some(Status::Working),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => Some(Status::Working),
         "PermissionRequest" => Some(Status::Waiting),
         "Notification" => {
             let kind = payload
@@ -48,15 +68,27 @@ pub fn interpret(agent: &str, event: &str, payload: &Value, current: Status) -> 
             let idle = kind == "idle_prompt" || msg.contains("waiting for your input");
             if idle && current == Status::Done {
                 None
-            } else {
+            } else if kind.is_empty() || idle || needs_you(payload) {
                 Some(Status::Waiting)
+            } else {
+                // agent_completed, auth_success, quota…: informational.
+                None
             }
         }
         "Stop" => Some(Status::Done),
+        "Interrupt" => Some(Status::Idle),
         "SessionEnd" => Some(Status::Idle),
         _ => None,
     };
     u
+}
+
+/// A notification that asks the user for something.
+fn needs_you(payload: &Value) -> bool {
+    matches!(
+        payload.get("notification_type").and_then(Value::as_str),
+        Some("permission_prompt" | "elicitation_dialog" | "agent_needs_input")
+    )
 }
 
 /// A keypress that interrupts an agent's turn: Esc or Ctrl-C, legacy or
@@ -133,6 +165,69 @@ mod tests {
             .status,
             None
         );
+    }
+
+    #[test]
+    fn subagent_events_and_informational_notifications() {
+        // A child working, starting or stopping never makes the session
+        // "waiting for you" or "done".
+        for ev in ["SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"] {
+            let u = interpret("claude", ev, &json!({"agent_id":"a"}), Status::Working);
+            assert_eq!(u.status, None, "{ev}");
+        }
+        let ask = interpret(
+            "claude",
+            "PermissionRequest",
+            &json!({"agent_id":"a"}),
+            Status::Working,
+        );
+        assert_eq!(ask.status, Some(Status::Waiting));
+        let answered = interpret(
+            "claude",
+            "PostToolUse",
+            &json!({"agent_id":"a"}),
+            Status::Waiting,
+        );
+        assert_eq!(answered.status, Some(Status::Working));
+        let bg_done = interpret(
+            "claude",
+            "Notification",
+            &json!({"notification_type":"agent_completed","message":"Agent finished"}),
+            Status::Done,
+        );
+        assert_eq!(bg_done.status, None);
+        // Codex hooks map like claude's.
+        let u = interpret(
+            "codex",
+            "UserPromptSubmit",
+            &json!({"session_id":"th","prompt":"go"}),
+            Status::Idle,
+        );
+        assert_eq!(u.status, Some(Status::Working));
+        assert_eq!(u.agent_session.as_deref(), Some("th"));
+        assert_eq!(
+            interpret("codex", "Interrupt", &json!({}), Status::Working).status,
+            Some(Status::Idle)
+        );
+    }
+
+    #[test]
+    fn task_notification_is_not_a_prompt() {
+        let u = interpret(
+            "claude",
+            "UserPromptSubmit",
+            &json!({"session_id":"s","prompt":"<task-notification>\n<task-id>a</task-id>"}),
+            Status::Done,
+        );
+        assert_eq!(u.status, Some(Status::Working));
+        assert_eq!(u.prompt, None);
+        let u = interpret(
+            "claude",
+            "UserPromptSubmit",
+            &json!({"session_id":"s","prompt":"<agent-message from=\"a1\">hi</agent-message>"}),
+            Status::Done,
+        );
+        assert_eq!(u.prompt, None);
     }
 
     #[test]

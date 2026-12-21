@@ -80,6 +80,43 @@ pub const GLOSSARY: &[Entry] = &[
         "add an existing repo / remove a project",
     ),
     e("worktrees", "ctrl+r", "reload config files"),
+    e(
+        "activity",
+        "i",
+        "agent activity panel: show / focus / hide (overlay on narrow screens)",
+    ),
+    e(
+        "activity",
+        "j k  enter",
+        "select a subagent / inspect it (enter again: larger view)",
+    ),
+    e(
+        "activity",
+        "space",
+        "collapse / expand a subagent's own subagents",
+    ),
+    e("activity", "[  ]", "earlier / later turns"),
+    e(
+        "activity",
+        "o",
+        "jump to the agent's terminal (to answer it)",
+    ),
+    e("activity", "<  >", "panel width"),
+    e(
+        "activity",
+        "esc",
+        "back out one level (detail → list → where you were)",
+    ),
+    e(
+        "activity",
+        "g",
+        "source control instead (closing it brings activity back)",
+    ),
+    e(
+        "activity",
+        "✓ ✗ ⊘ ?",
+        "subagent complete / failed / cancelled / unconfirmed",
+    ),
     e("source control", "g", "open / focus / hide the panel"),
     e(
         "source control",
@@ -183,6 +220,18 @@ pub fn context_hints(app: &App) -> Vec<(String, String)> {
         (None, Mode::Nav) => {}
     }
 
+    if app.act.focused && app.act.rect.width > 0 {
+        push("enter", "inspect");
+        push("j/k", "move");
+        push("[ ]", "turns");
+        push("o", "terminal");
+        push("g", "git");
+        push("i", "hide");
+        push("esc", "back");
+        push("?", "keys");
+        return h;
+    }
+
     if app.git.visible && app.git.focused {
         push("space", "stage/unstage");
         push("enter", "diff");
@@ -255,6 +304,9 @@ pub fn context_hints(app: &App) -> Vec<(String, String)> {
             push("t", "shell");
             push("r", "run");
             push("g", "git");
+            if app.activity_session().is_some() {
+                push("i", "activity");
+            }
             push("e", "vscode");
             if matches!(app.selected_worktree(), Some((_, w)) if !w.is_main) {
                 push("D", "remove wt");

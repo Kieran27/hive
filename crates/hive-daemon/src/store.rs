@@ -8,7 +8,8 @@ use anyhow::Result;
 use hive_core::protocol::SessionKind;
 use rusqlite::{params, Connection, OptionalExtension};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE projects (id TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, added_at INTEGER NOT NULL);
 CREATE TABLE slots (path TEXT PRIMARY KEY, project TEXT NOT NULL, slot INTEGER NOT NULL);
 CREATE TABLE sessions (
@@ -16,7 +17,11 @@ CREATE TABLE sessions (
     title TEXT NOT NULL, cwd TEXT NOT NULL, agent_session TEXT, last_prompt TEXT, created_at INTEGER NOT NULL
 );
 CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"#];
+"#,
+    r#"
+CREATE TABLE activity (session TEXT PRIMARY KEY, data TEXT NOT NULL);
+"#,
+];
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -96,6 +101,10 @@ impl Store {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM projects WHERE id = ?1", [id])?;
         c.execute("DELETE FROM slots WHERE project = ?1", [id])?;
+        c.execute(
+            "DELETE FROM activity WHERE session IN (SELECT id FROM sessions WHERE project = ?1)",
+            [id],
+        )?;
         c.execute("DELETE FROM sessions WHERE project = ?1", [id])?;
         Ok(())
     }
@@ -151,6 +160,30 @@ impl Store {
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+        c.execute("DELETE FROM activity WHERE session = ?1", [id])?;
+        Ok(())
+    }
+
+    /// A session's activity record (bounded JSON, see `hive_core::activity`).
+    pub fn save_activity(&self, session: &str, json: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO activity (session, data) VALUES (?1, ?2) ON CONFLICT(session) DO UPDATE SET data = ?2",
+            [session, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn activities(&self) -> Result<Vec<(String, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT session, data FROM activity")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_activity(&self, session: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM activity WHERE session = ?1", [session])?;
         Ok(())
     }
 
@@ -223,8 +256,15 @@ mod tests {
         s.save_session(&sess).unwrap();
         let back = s.sessions().unwrap();
         assert_eq!(back[0].kind, sess.kind);
+        s.save_activity("a", "{}").unwrap();
+        s.save_activity("a", "{\"x\":1}").unwrap();
+        assert_eq!(
+            s.activities().unwrap(),
+            vec![("a".into(), "{\"x\":1}".into())]
+        );
         s.remove_project(&id).unwrap();
         assert!(s.sessions().unwrap().is_empty());
+        assert!(s.activities().unwrap().is_empty());
         s.set_kv("ui", "{}").unwrap();
         assert_eq!(s.get_kv("ui").unwrap().as_deref(), Some("{}"));
     }

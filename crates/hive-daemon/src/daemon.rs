@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use hive_core::config::{GlobalConfig, ProjectConfig};
+use hive_core::activity::{ActivityEntry, EntryKind, SessionActivity, Support};
+use hive_core::config::{AgentCommand, GlobalConfig, ProjectConfig};
 use hive_core::protocol::*;
 use hive_core::template::{render, shell_join, Vars};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::activity;
 use crate::commands;
 use crate::git;
 use crate::ports;
@@ -37,6 +39,15 @@ pub struct Session {
     pub pty: Option<Arc<PtySession>>,
 }
 
+/// Agent activity, kept apart from `State` so hook bursts never contend
+/// with PTY bookkeeping. `pending` marks sessions changed since the last
+/// flush, with the history entries clients haven't seen yet.
+#[derive(Default)]
+struct ActivityState {
+    by_session: HashMap<String, SessionActivity>,
+    pending: HashMap<String, Vec<ActivityEntry>>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub projects: Vec<Project>,
@@ -53,6 +64,9 @@ pub struct Daemon {
     pub shutdown: tokio::sync::Notify,
     /// Serialises git operations across clients (avoids index.lock races).
     git_lock: tokio::sync::Mutex<()>,
+    activity: Mutex<ActivityState>,
+    /// Whether the configured codex supports hooks: (cmd, supported).
+    codex_hooks: Mutex<Option<(String, bool)>>,
 }
 
 impl Daemon {
@@ -70,6 +84,8 @@ impl Daemon {
             hive_bin,
             shutdown: tokio::sync::Notify::new(),
             git_lock: tokio::sync::Mutex::new(()),
+            activity: Mutex::new(ActivityState::default()),
+            codex_hooks: Mutex::new(None),
         })
     }
 
@@ -100,9 +116,19 @@ impl Daemon {
             });
         }
         let mut sessions = Vec::new();
+        let mut saved: HashMap<String, SessionActivity> = self
+            .store
+            .activities()?
+            .into_iter()
+            .filter_map(|(id, json)| Some((id, serde_json::from_str(&json).ok()?)))
+            .collect();
+        let mut restored = HashMap::new();
         for s in self.store.sessions()? {
             // Only conversations worth resuming come back after a restart.
             if s.kind.is_agent() && s.agent_session.is_some() && s.last_prompt.is_some() {
+                if let Some(a) = saved.remove(&s.id) {
+                    restored.insert(s.id.clone(), activity::restore(a));
+                }
                 sessions.push(Session {
                     info: stored_to_info(&s),
                     pty: None,
@@ -111,11 +137,21 @@ impl Daemon {
                 let _ = self.store.delete_session(&s.id);
             }
         }
+        for id in saved.into_keys() {
+            let _ = self.store.delete_activity(&id);
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.projects = projects;
             st.sessions = sessions;
         }
+        self.activity.lock().unwrap().by_session = restored;
+        // Learn whether codex takes hooks before the first codex launch.
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let cmd = me.global.read().unwrap().agents.codex.clone();
+            me.codex_hooks_enabled(&cmd);
+        });
         // Worktrees are scanned by the server's poller right after it starts
         // accepting, so a slow `git status` never delays the first client.
         Ok(())
@@ -148,11 +184,20 @@ impl Daemon {
     }
 
     pub fn snapshot(&self) -> ServerEvent {
+        let activity = self
+            .activity
+            .lock()
+            .unwrap()
+            .by_session
+            .values()
+            .cloned()
+            .collect();
         let st = self.state.lock().unwrap();
         ServerEvent::Snapshot {
             projects: st.projects.iter().map(project_info).collect(),
             sessions: st.sessions.iter().map(|s| s.info.clone()).collect(),
             ui_state: self.store.get_kv("ui_state").ok().flatten(),
+            activity,
         }
     }
 
@@ -178,6 +223,134 @@ impl Daemon {
             }
             self.broadcast(ServerEvent::SessionUpsert(info));
         }
+    }
+
+    // ------------------------------------------------------------ activity
+
+    /// Send coalesced activity changes (called a few times a second) and
+    /// persist them. Each upsert carries only the new history entries.
+    pub fn flush_activity(&self) {
+        let out: Vec<(SessionActivity, Vec<ActivityEntry>, String)> = {
+            let mut act = self.activity.lock().unwrap();
+            let pending = std::mem::take(&mut act.pending);
+            pending
+                .into_iter()
+                .filter_map(|(id, appended)| {
+                    let a = act.by_session.get(&id)?;
+                    let json = serde_json::to_string(a).ok()?;
+                    let mut slim = a.clone();
+                    slim.history.clear();
+                    Some((slim, appended, json))
+                })
+                .collect()
+        };
+        for (slim, appended, json) in out {
+            let _ = self.store.save_activity(&slim.session, &json);
+            self.broadcast(ServerEvent::ActivityUpsert {
+                activity: slim,
+                appended,
+            });
+        }
+    }
+
+    fn mark_activity(act: &mut ActivityState, id: &str, entries: Vec<ActivityEntry>) {
+        let p = act.pending.entry(id.to_string()).or_default();
+        p.extend(entries);
+        // Bounded even if no client drains it for a while.
+        if p.len() > hive_core::activity::HISTORY_MAX {
+            let drop = p.len() - hive_core::activity::HISTORY_MAX;
+            p.drain(..drop);
+        }
+    }
+
+    /// A launch (new or resumed) of an agent session.
+    fn activity_launched(&self, info: &SessionInfo) {
+        let provider = match info.kind {
+            SessionKind::Claude => "claude",
+            SessionKind::Codex => "codex",
+            _ => return,
+        };
+        let support = if info.kind == SessionKind::Codex {
+            let cmd = self.global.read().unwrap().agents.codex.clone();
+            match (cmd.hooks, self.codex_hooks_enabled(&cmd)) {
+                (_, true) => Support::Pending,
+                (Some(false), _) => {
+                    Support::Unavailable("Codex hooks are off (agents.codex.hooks = false)".into())
+                }
+                _ => Support::Unavailable(
+                    "This Codex has no hooks; only turn completion is reported".into(),
+                ),
+            }
+        } else {
+            Support::Pending
+        };
+        let mut act = self.activity.lock().unwrap();
+        let a = act
+            .by_session
+            .entry(info.id.clone())
+            .or_insert_with(|| SessionActivity::new(&info.id, provider));
+        a.support = support;
+        a.restored = false;
+        Self::mark_activity(&mut act, &info.id, vec![]);
+    }
+
+    fn activity_hook(&self, n: &Notify, payload: &serde_json::Value) {
+        let mut act = self.activity.lock().unwrap();
+        let Some(a) = act.by_session.get_mut(&n.session) else {
+            return;
+        };
+        let entries = activity::apply(
+            a,
+            activity::Hook {
+                agent: &n.agent,
+                event: &n.event,
+                payload,
+                at: hive_core::now_ms(),
+            },
+        );
+        Self::mark_activity(&mut act, &n.session, entries);
+    }
+
+    /// The agent process ended: whatever was running is no longer observed.
+    fn activity_exited(&self, id: &str, code: Option<i32>) {
+        let mut act = self.activity.lock().unwrap();
+        let Some(a) = act.by_session.get_mut(id) else {
+            return;
+        };
+        activity::mark_unconfirmed(a);
+        let e = ActivityEntry {
+            at: hive_core::now_ms(),
+            kind: EntryKind::Info,
+            text: match code {
+                Some(0) | None => "Agent exited".into(),
+                Some(c) => format!("Agent exited (code {c})"),
+            },
+            node: None,
+        };
+        a.history.push(e.clone());
+        if a.history.len() > hive_core::activity::HISTORY_MAX {
+            a.history.remove(0);
+        }
+        Self::mark_activity(&mut act, id, vec![e]);
+    }
+
+    /// Whether to pass hooks to codex: config, else `codex features list`
+    /// (once per configured command).
+    fn codex_hooks_enabled(&self, cmd: &AgentCommand) -> bool {
+        if let Some(v) = cmd.hooks {
+            return v;
+        }
+        let mut cache = self.codex_hooks.lock().unwrap();
+        if let Some((c, v)) = cache.as_ref() {
+            if *c == cmd.cmd {
+                return *v;
+            }
+        }
+        let shell = self.global.read().unwrap().shell();
+        let v = probe_codex_hooks(&shell, &cmd.cmd);
+        tracing::info!("codex hooks supported: {v}");
+        *cache = Some((cmd.cmd.clone(), v));
+        v
     }
 
     // ------------------------------------------------------------ projects
@@ -524,6 +697,7 @@ impl Daemon {
             s.info.exit_code = code;
             s.info.status = Status::Exited;
         }
+        self.activity_exited(id, code);
         self.upsert(id);
     }
 
@@ -562,12 +736,14 @@ impl Daemon {
                 } else {
                     &g.agents.codex
                 };
+                let codex_hooks = info.kind == SessionKind::Codex && self.codex_hooks_enabled(cmd);
                 let argv = hive_core::agents::launch_argv(
                     &info.kind,
                     cmd,
                     &self.hive_bin,
                     &hive_core::paths::claude_settings_file(),
                     resume,
+                    codex_hooks,
                 );
                 commands::interactive_login_shell(&shell, format!("exec {}", shell_join(&argv)))
             }
@@ -588,6 +764,7 @@ impl Daemon {
         let (program, args) = self.command_for(&info, None);
         let pty = self.launch(&info, program, args, vec![], req.cols, req.rows)?;
         let id = info.id.clone();
+        self.activity_launched(&info);
         self.register(info, pty);
         Ok(id)
     }
@@ -615,6 +792,7 @@ impl Daemon {
         info.exit_code = None;
         info.status = Status::Idle;
         let pty = self.launch(&info, program, args, vec![], cols, rows)?;
+        self.activity_launched(&info);
         self.register(info, pty);
         Ok(())
     }
@@ -643,6 +821,11 @@ impl Daemon {
             before != st.sessions.len()
         };
         let _ = self.store.delete_session(id);
+        {
+            let mut act = self.activity.lock().unwrap();
+            act.by_session.remove(id);
+            act.pending.remove(id);
+        }
         if removed {
             self.broadcast(ServerEvent::SessionRemoved { session: id.into() });
         }
@@ -674,7 +857,7 @@ impl Daemon {
     }
 
     fn input(&self, id: &str, data: Vec<u8>) {
-        let (pty, changed) = {
+        let (pty, changed, submit_codex) = {
             let mut st = self.state.lock().unwrap();
             let Some(s) = st.sessions.iter_mut().find(|s| s.info.id == id) else {
                 return;
@@ -696,12 +879,19 @@ impl Daemon {
             } else if cancel {
                 s.info.status = Status::Idle;
             }
-            (s.pty.clone(), submit || cancel)
+            (s.pty.clone(), submit || cancel, submit)
         };
         if let Some(p) = pty {
             p.write(data);
         }
         if changed {
+            if submit_codex {
+                let mut act = self.activity.lock().unwrap();
+                if let Some(a) = act.by_session.get_mut(id) {
+                    let entries = activity::input_submitted(a, hive_core::now_ms());
+                    Self::mark_activity(&mut act, id, entries);
+                }
+            }
             self.upsert(id);
         }
     }
@@ -737,6 +927,7 @@ impl Daemon {
                 }
             }
         }
+        self.activity_hook(&n, &payload);
         self.upsert(&n.session);
     }
 
@@ -1445,6 +1636,48 @@ pub fn validate_project_name(name: &str) -> Result<String> {
     Ok(n.to_string())
 }
 
+/// `codex features list` through the user's shell (so PATH matches the
+/// agent launch) and look for `hooks … true`. Any failure means no.
+fn probe_codex_hooks(shell: &str, cmd: &str) -> bool {
+    let (program, args) = commands::interactive_login_shell(
+        shell,
+        format!("exec {} features list", shell_join(&[cmd.to_string()])),
+    );
+    let child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut o, &mut out);
+    }
+    codex_features_have_hooks(&out)
+}
+
+fn codex_features_have_hooks(out: &str) -> bool {
+    out.lines().any(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        w.first() == Some(&"hooks") && w.last() == Some(&"true")
+    })
+}
+
 fn stored_to_info(s: &StoredSession) -> SessionInfo {
     SessionInfo {
         id: s.id.clone(),
@@ -1480,6 +1713,14 @@ fn info_to_stored(i: &SessionInfo) -> StoredSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_features_parse() {
+        let out = "guardian   stable  false\nhooks                                    stable             true\nplugin_hooks  removed  false\n";
+        assert!(codex_features_have_hooks(out));
+        assert!(!codex_features_have_hooks("hooks  stable  false\n"));
+        assert!(!codex_features_have_hooks("plugin_hooks stable true\n"));
+    }
 
     #[test]
     fn project_names() {

@@ -176,6 +176,8 @@ impl App {
         } else {
             self.git.visible = true;
             self.git.focused = true;
+            self.act.focused = false;
+            self.act.overlay = false;
             self.git_tick(true);
         }
         self.ui_dirty = true;

@@ -1,5 +1,6 @@
 //! Types and helpers shared by the hive daemon, TUI and CLI.
 
+pub mod activity;
 pub mod agents;
 pub mod codec;
 pub mod config;
@@ -9,7 +10,7 @@ pub mod sanitize;
 pub mod template;
 
 /// Bumped whenever `protocol` changes shape; the TUI refuses a mismatched daemon.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub fn new_id() -> String {
     ulid::Ulid::new().to_string().to_lowercase()

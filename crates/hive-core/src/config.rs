@@ -44,10 +44,12 @@ impl Default for AgentsConfig {
             claude: AgentCommand {
                 cmd: "claude".into(),
                 args: vec![],
+                hooks: None,
             },
             codex: AgentCommand {
                 cmd: "codex".into(),
                 args: vec![],
+                hooks: None,
             },
         }
     }
@@ -58,6 +60,9 @@ impl Default for AgentsConfig {
 pub struct AgentCommand {
     pub cmd: String,
     pub args: Vec<String>,
+    /// Codex only: pass hive's activity hooks with `-c hooks.*`. Unset =
+    /// when `codex features list` says hooks are supported.
+    pub hooks: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -90,6 +95,10 @@ pub struct UiConfig {
     pub mouse: bool,
     /// Hexagons before the name in the sidebar title.
     pub logo: bool,
+    /// Show the activity panel next to agent sessions (toggle with `i`).
+    pub activity: bool,
+    /// Activity panel width in columns.
+    pub activity_width: u16,
 }
 
 impl Default for UiConfig {
@@ -99,6 +108,8 @@ impl Default for UiConfig {
             desktop_notifications: false,
             mouse: true,
             logo: true,
+            activity: true,
+            activity_width: 44,
         }
     }
 }
