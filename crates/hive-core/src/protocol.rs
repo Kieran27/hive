@@ -93,6 +93,11 @@ pub enum ClientRequest {
     MarkSeen {
         session: String,
     },
+    /// Dismiss a session's inbox items (failures) up to `at`.
+    AckActivity {
+        session: String,
+        at: i64,
+    },
     SaveUiState {
         state: String,
     },

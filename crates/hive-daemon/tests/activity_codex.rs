@@ -290,5 +290,32 @@ hooks = true
         })
         .await;
     assert_eq!(done.agent_session.as_deref(), Some("root"));
+
+    // Dismissing inbox items is kept by the daemon (and across restarts).
+    let at = hive_core::now_ms();
+    c.send(ClientRequest::AckActivity {
+        session: id.clone(),
+        at,
+    })
+    .await;
+    c.until(|e| match e {
+        ServerEvent::ActivityUpsert { activity, .. }
+            if activity.session == id && activity.acked_at == at =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     daemon.shutdown_all();
+    let store = hive_daemon::store::Store::open(&hive_core::paths::db_file()).unwrap();
+    let again = hive_daemon::daemon::Daemon::new(store, "/bin/echo".into());
+    again.bootstrap().await.unwrap();
+    let ServerEvent::Snapshot { activity, .. } = again.snapshot() else {
+        panic!()
+    };
+    let r = activity.iter().find(|x| x.session == id).expect("restored");
+    assert_eq!(r.acked_at, at);
+    assert_eq!(r.thread.as_deref(), Some("root"));
 }

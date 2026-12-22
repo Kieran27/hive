@@ -388,7 +388,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn focus_session(&mut self, id: &str) {
+    pub(crate) fn focus_session(&mut self, id: &str) {
         let Some(s) = self.session(id).cloned() else {
             self.pending_focus = Some(id.to_string());
             return;
@@ -1293,6 +1293,7 @@ impl App {
             KeyCode::Char('w') => self.close_active(),
             KeyCode::Char('u') => self.resume_active(),
             KeyCode::Char('.') => self.next_attention(),
+            KeyCode::Char('I') => self.overview_toggle(),
             KeyCode::Char('/') => self.open_palette(),
             KeyCode::Char('?') => self.overlay = Some(Overlay::help()),
             KeyCode::Char('[') => self.cycle_group_focus(-1),

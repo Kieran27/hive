@@ -117,6 +117,27 @@ pub const GLOSSARY: &[Entry] = &[
         "✓ ✗ ⊘ ?",
         "subagent complete / failed / cancelled / unconfirmed",
     ),
+    e(
+        "activity",
+        "I",
+        "All: inbox + every agent session, from any tab (again: back)",
+    ),
+    e("activity", "v", "switch the panel between Current and All"),
+    e(
+        "activity",
+        "enter",
+        "(All) open that exact session, on the subagent it's about",
+    ),
+    e(
+        "activity",
+        "x",
+        "(All) dismiss: a failure, or a finished turn (marked seen)",
+    ),
+    e(
+        "activity",
+        "f",
+        "(All) show idle sessions too / only active ones",
+    ),
     e("source control", "g", "open / focus / hide the panel"),
     e(
         "source control",
@@ -220,11 +241,27 @@ pub fn context_hints(app: &App) -> Vec<(String, String)> {
         (None, Mode::Nav) => {}
     }
 
+    if app.act.focused
+        && app.act.rect.width > 0
+        && app.act.scope == crate::activity_panel::Scope::All
+    {
+        push("enter", "open");
+        push("j/k", "move");
+        push("x", "dismiss");
+        push("f", "all/active");
+        push("v", "current");
+        push("g", "git");
+        push("esc", "back");
+        push("?", "keys");
+        return h;
+    }
+
     if app.act.focused && app.act.rect.width > 0 {
         push("enter", "inspect");
         push("j/k", "move");
         push("[ ]", "turns");
         push("o", "terminal");
+        push("v", "all");
         push("g", "git");
         push("i", "hide");
         push("esc", "back");
@@ -306,6 +343,9 @@ pub fn context_hints(app: &App) -> Vec<(String, String)> {
             push("g", "git");
             if app.activity_session().is_some() {
                 push("i", "activity");
+            }
+            if app.inbox_count() > 0 {
+                push("I", "inbox");
             }
             push("e", "vscode");
             if matches!(app.selected_worktree(), Some((_, w)) if !w.is_main) {

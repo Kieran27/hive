@@ -317,6 +317,18 @@ impl Daemon {
         Self::mark_activity(&mut act, &n.session, entries);
     }
 
+    /// The user dismissed this session's inbox items up to `at`.
+    fn ack_activity(&self, id: &str, at: i64) {
+        let mut act = self.activity.lock().unwrap();
+        let Some(a) = act.by_session.get_mut(id) else {
+            return;
+        };
+        if at > a.acked_at {
+            a.acked_at = at.min(hive_core::now_ms());
+            Self::mark_activity(&mut act, id, vec![]);
+        }
+    }
+
     /// A Codex hook fired inside a subagent: attach that child's own
     /// identity (path, nickname, role) as `hive_meta`, from the header of
     /// the transcript the hook names. Nothing else is read from it.
@@ -1525,6 +1537,7 @@ impl Daemon {
                 }
                 ClientRequest::Notify(n) => self.notify(n),
                 ClientRequest::MarkSeen { session } => self.mark_seen(&session),
+                ClientRequest::AckActivity { session, at } => self.ack_activity(&session, at),
                 ClientRequest::SaveUiState { state } => self.store.set_kv("ui_state", &state)?,
                 ClientRequest::AskChoices {
                     project,

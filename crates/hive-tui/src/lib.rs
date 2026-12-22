@@ -8,6 +8,7 @@ pub mod git_panel;
 pub mod help;
 pub mod keys;
 pub mod overlay;
+pub mod overview;
 pub mod term;
 pub mod ui;
 

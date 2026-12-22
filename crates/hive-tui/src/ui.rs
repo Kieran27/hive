@@ -125,7 +125,8 @@ pub fn layout(app: &mut App, area: Rect) {
     app.areas.main_full = main;
     // Activity follows agent tabs; source control replaces it while open.
     let agent_tab = app.activity_session().is_some();
-    let (act_rect, docked) = app.act.place(main, agent_tab && !app.git.visible);
+    let all = app.act.scope == crate::activity_panel::Scope::All && app.act.all_open;
+    let (act_rect, docked) = app.act.place(main, (agent_tab || all) && !app.git.visible);
     match act_rect {
         Some(r) => {
             app.act.rect = r;
@@ -1323,9 +1324,10 @@ fn draw_git_panel(f: &mut Frame, app: &mut App) {
         .title(Line::from(crate::activity_panel::title_spans(
             crate::activity_panel::PanelTab::Git,
             focused,
+            app.inbox_count(),
         )));
     f.render_widget(block, rect);
-    app.act.tab_hits = crate::activity_panel::title_hits(rect);
+    app.act.tab_hits = crate::activity_panel::title_hits(rect, app.inbox_count());
     let inner = Rect {
         x: rect.x + 1,
         y: rect.y + 1,

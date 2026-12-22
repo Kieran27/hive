@@ -32,8 +32,18 @@ pub const PARENT: &str = "@parent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelTab {
+    /// The selected agent session.
     Activity,
+    /// Every agent session, with the inbox.
+    All,
     Git,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Current,
+    All,
 }
 
 #[derive(Debug, Default)]
@@ -50,16 +60,25 @@ pub struct ActivityPanel {
     /// `Activity` / `Git` in either panel's title.
     pub tab_hits: Vec<(Rect, PanelTab)>,
     /// Selected row per session, by stable key.
-    sel: HashMap<String, String>,
+    pub(crate) sel: HashMap<String, String>,
     /// Collapsed tasks (their subtasks hidden).
     pub collapsed: HashSet<String>,
     /// Viewed turn per session (absent = the current one).
     turn: HashMap<String, String>,
     /// Row being inspected, per session.
-    detail: HashMap<String, String>,
+    pub(crate) detail: HashMap<String, String>,
     pub detail_scroll: u16,
     /// Focus came from TERM mode (by a click); Esc goes back there.
     return_to_term: bool,
+    /// Current session or all of them.
+    pub scope: Scope,
+    /// All scope was opened explicitly, so it shows on any tab.
+    pub all_open: bool,
+    /// All scope lists idle sessions too (default: active / unresolved).
+    pub all_everything: bool,
+    /// Selected row in All scope, by stable key.
+    pub(crate) all_sel: Option<String>,
+    pub(crate) all_scroll: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -353,7 +372,7 @@ impl App {
 
     /// `i`: show / focus / hide, like `g` for source control.
     pub fn activity_toggle(&mut self) {
-        if self.activity_session().is_none() {
+        if self.activity_session().is_none() && !self.act.all_open {
             return self.toast(
                 hive_core::protocol::ToastLevel::Info,
                 "activity follows agent tabs — open a Claude or Codex session",
@@ -389,7 +408,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn act_focus(&mut self, from_click: bool) {
+    pub(crate) fn act_focus(&mut self, from_click: bool) {
         self.act.return_to_term = from_click && self.mode == Mode::Terminal;
         self.act.focused = true;
         self.git.focused = false;
@@ -397,7 +416,7 @@ impl App {
     }
 
     /// Esc on the list: give focus back where it came from.
-    fn act_unfocus(&mut self) {
+    pub(crate) fn act_unfocus(&mut self) {
         self.act.focused = false;
         self.act.overlay = false;
         if std::mem::take(&mut self.act.return_to_term) {
@@ -489,11 +508,17 @@ impl App {
         {
             return false;
         }
+        if self.act.scope == Scope::All && self.overview_key(key) {
+            self.dirty = true;
+            return true;
+        }
         let in_detail = self
             .activity_session()
             .map(|id| self.act.detail.contains_key(&id))
             .unwrap_or(false);
         match key.code {
+            KeyCode::Char('v') => self.set_scope(Scope::All),
+            KeyCode::Char('I') => self.overview_toggle(),
             KeyCode::Char('j') | KeyCode::Down => {
                 if in_detail {
                     self.act.detail_scroll = self.act.detail_scroll.saturating_add(1);
@@ -575,7 +600,21 @@ impl App {
         };
         match tab {
             PanelTab::Git if !self.git.visible => self.git_toggle(),
-            PanelTab::Activity if self.git.visible => self.activity_toggle(),
+            PanelTab::Activity => {
+                if self.git.visible {
+                    self.act.scope = Scope::Current;
+                    self.activity_toggle();
+                } else {
+                    self.set_scope(Scope::Current);
+                }
+            }
+            PanelTab::All => {
+                if self.git.visible || self.act.rect.width == 0 {
+                    self.overview_toggle();
+                } else {
+                    self.set_scope(Scope::All);
+                }
+            }
             _ => {}
         }
         self.dirty = true;
@@ -587,6 +626,11 @@ impl App {
         let pos = Position { x: col, y: row };
         if self.act.rect.width == 0 || !self.act.rect.contains(pos) {
             return false;
+        }
+        if self.act.scope == Scope::All {
+            self.overview_mouse(kind, row);
+            self.dirty = true;
+            return true;
         }
         let in_detail = self
             .activity_session()
@@ -640,16 +684,20 @@ impl App {
 
 // ---------------------------------------------------------------- drawing
 
-fn key_span(k: &str) -> Span<'static> {
+pub(crate) fn key_span(k: &str) -> Span<'static> {
     Span::styled(k.to_string(), Style::default().fg(ACCENT).bold())
 }
 
-fn dim(t: impl Into<String>) -> Span<'static> {
+pub(crate) fn dim(t: impl Into<String>) -> Span<'static> {
     Span::styled(t.into(), Style::default().fg(DIM))
 }
 
 /// `left ……… right` in `width` columns.
-fn spread(left: Vec<Span<'static>>, right: Span<'static>, width: usize) -> Line<'static> {
+pub(crate) fn spread(
+    left: Vec<Span<'static>>,
+    right: Span<'static>,
+    width: usize,
+) -> Line<'static> {
     let rw = right.content.width();
     let room = width.saturating_sub(rw + 1);
     let mut used = 0;
@@ -670,46 +718,61 @@ fn spread(left: Vec<Span<'static>>, right: Span<'static>, width: usize) -> Line<
     Line::from(spans)
 }
 
-/// Lines for the panel title: `Activity │ Git` with the active one lit.
-pub fn title_spans(active: PanelTab, focused: bool) -> Vec<Span<'static>> {
+fn tab_labels(inbox: usize) -> [(String, PanelTab); 3] {
+    let all = if inbox > 0 {
+        format!(" All {inbox} ")
+    } else {
+        " All ".into()
+    };
+    [
+        (" Current ".into(), PanelTab::Activity),
+        (all, PanelTab::All),
+        (" Git ".into(), PanelTab::Git),
+    ]
+}
+
+/// The panel title: `Current │ All 3 │ Git` with the active one lit; the
+/// number is the inbox across every session.
+pub fn title_spans(active: PanelTab, focused: bool, inbox: usize) -> Vec<Span<'static>> {
     let on = Style::default()
         .fg(if focused { ACCENT } else { Color::Gray })
         .add_modifier(Modifier::BOLD);
     let off = Style::default().fg(DIM);
-    let (a, g) = match active {
-        PanelTab::Activity => (on, off),
-        PanelTab::Git => (off, on),
-    };
-    vec![
-        Span::styled(" Activity ", a),
-        Span::styled("│", off),
-        Span::styled(" Git ", g),
-    ]
+    let mut out = vec![];
+    for (i, (label, tab)) in tab_labels(inbox).into_iter().enumerate() {
+        if i > 0 {
+            out.push(Span::styled("│", off));
+        }
+        let style = if tab == active {
+            on
+        } else if tab == PanelTab::All && inbox > 0 {
+            Style::default().fg(ACCENT)
+        } else {
+            off
+        };
+        out.push(Span::styled(label, style));
+    }
+    out
 }
 
 /// Hit rects for `title_spans` drawn on `rect`'s top border.
-pub fn title_hits(rect: Rect) -> Vec<(Rect, PanelTab)> {
-    let y = rect.y;
-    vec![
-        (
+pub fn title_hits(rect: Rect, inbox: usize) -> Vec<(Rect, PanelTab)> {
+    let mut x = rect.x + 1;
+    let mut out = vec![];
+    for (label, tab) in tab_labels(inbox) {
+        let w = label.width() as u16;
+        out.push((
             Rect {
-                x: rect.x + 1,
-                y,
-                width: 10,
+                x,
+                y: rect.y,
+                width: w,
                 height: 1,
             },
-            PanelTab::Activity,
-        ),
-        (
-            Rect {
-                x: rect.x + 12,
-                y,
-                width: 5,
-                height: 1,
-            },
-            PanelTab::Git,
-        ),
-    ]
+            tab,
+        ));
+        x += w + 1;
+    }
+    out
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -723,9 +786,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
-        .title(Line::from(title_spans(PanelTab::Activity, focused)));
+        .title(Line::from(title_spans(
+            match app.act.scope {
+                Scope::Current => PanelTab::Activity,
+                Scope::All => PanelTab::All,
+            },
+            focused,
+            app.inbox_count(),
+        )));
     f.render_widget(block, rect);
-    app.act.tab_hits = title_hits(rect);
+    app.act.tab_hits = title_hits(rect, app.inbox_count());
     app.act.row_hits.clear();
     let inner = Rect {
         x: rect.x + 1,
@@ -742,6 +812,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         height: inner.height - hints_h,
         ..inner
     };
+    if app.act.scope == Scope::All {
+        return crate::overview::draw(f, app, body, inner, focused);
+    }
     let Some(id) = app.activity_session() else {
         return;
     };
@@ -1128,7 +1201,7 @@ fn field(name: &str, value: impl Into<String>) -> Line<'static> {
     ])
 }
 
-fn section(name: &str) -> Line<'static> {
+pub(crate) fn section(name: &str) -> Line<'static> {
     Line::from(Span::styled(
         name.to_string(),
         Style::default().fg(Color::Gray).bold(),
@@ -1342,7 +1415,11 @@ mod tests {
 
     /// Synthetic data: session A has children, B has none.
     fn app() -> App {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app_rx().0
+    }
+
+    fn app_rx() -> (App, tokio::sync::mpsc::UnboundedReceiver<ClientRequest>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(tx, GlobalConfig::default());
         let mut a = SessionActivity::new("A", "claude");
         a.support = Support::Live;
@@ -1402,7 +1479,7 @@ mod tests {
             activity: vec![a, b],
         });
         app.sel = 1; // the worktree row
-        app
+        (app, rx)
     }
 
     fn render(app: &mut App, w: u16, h: u16) -> Vec<String> {
@@ -1461,6 +1538,112 @@ mod tests {
         // Selection is by identity, so inserted rows don't shift it.
         assert_eq!(app.act_selected().as_deref(), Some("k2"));
         assert_eq!(app.activity["A"].history.len(), 50);
+    }
+
+    #[test]
+    fn overview_inbox_opens_the_exact_session() {
+        let (mut app, mut rx) = app_rx();
+        // A: a subagent asks for approval. B: finished, unread.
+        let mut a = app.activity["A"].clone();
+        a.attention = Some(Attention {
+            kind: AttentionKind::Permission,
+            label: "Approve: Running npm test".into(),
+            owner: Some("k2".into()),
+            at: hive_core::now_ms() - 2_000,
+        });
+        let mut b = app.activity["B"].clone();
+        b.turns[0].outcome = Outcome::Complete;
+        b.turns[0].ended_at = Some(hive_core::now_ms() - 1_000);
+        b.turns[0].result = Some("Shipped it".into());
+        let mut sa = session("A", "alpha");
+        sa.status = Status::Waiting;
+        let mut sb = session("B", "beta");
+        sb.status = Status::Done;
+        for s in [sa, sb] {
+            app.on_server(ServerEvent::SessionUpsert(s));
+        }
+        for x in [a, b] {
+            app.on_server(ServerEvent::ActivityUpsert {
+                activity: x,
+                appended: vec![],
+            });
+        }
+        let key = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+        render(&mut app, 200, 40);
+        key(&mut app, KeyCode::Char('I'));
+        let screen = render(&mut app, 200, 40).join("\n");
+        assert_eq!(app.act.scope, Scope::All);
+        assert!(screen.contains("All 3"), "{screen}"); // A waits + k3 failed, B done
+        assert!(screen.contains("INBOX") && screen.contains("AGENTS"));
+        assert!(screen.contains("Approve: Running npm test"));
+        assert!(screen.contains("Finished: Shipped it"));
+
+        // Bursts of events never move the selection.
+        key(&mut app, KeyCode::Char('j'));
+        let picked = app.act.all_sel.clone();
+        app.on_server(ServerEvent::ActivityUpsert {
+            activity: app.activity["A"].clone(),
+            appended: vec![],
+        });
+        assert_eq!(app.act.all_sel, picked);
+
+        // x on B's completion marks it seen; nothing else is sent.
+        let items = app.inbox_all();
+        assert_eq!(items[0].kind, InboxKind::NeedsYou);
+        let done = app
+            .overview_targets()
+            .into_iter()
+            .position(
+                |t| matches!(&t, crate::overview::Target::Inbox(i) if i.kind == InboxKind::Done),
+            )
+            .unwrap();
+        while app.overview_selected().map(|t| t.key()) != Some(app.overview_targets()[done].key()) {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        while rx.try_recv().is_ok() {}
+        key(&mut app, KeyCode::Char('x'));
+        assert!(matches!(rx.try_recv(), Ok(ClientRequest::MarkSeen { session }) if session == "B"));
+
+        // Enter on the decision: A, on the subagent that asked, panel kept.
+        key(&mut app, KeyCode::Home);
+        key(&mut app, KeyCode::Enter);
+        render(&mut app, 200, 40);
+        assert_eq!(app.focused_session().as_deref(), Some("A"));
+        assert_eq!(app.act.scope, Scope::Current);
+        assert_eq!(app.act_selected().as_deref(), Some("k2"));
+        assert!(app.act.focused && app.mode == Mode::Nav);
+        while let Ok(r) = rx.try_recv() {
+            assert!(
+                !matches!(r, ClientRequest::Input { .. }),
+                "no keys to a terminal"
+            );
+        }
+        // x on a decision only explains; it can't be dismissed.
+        key(&mut app, KeyCode::Char('v'));
+        key(&mut app, KeyCode::Home);
+        key(&mut app, KeyCode::Char('x'));
+        assert!(rx.try_recv().is_err());
+        for (w, h) in [(200, 40), (120, 30), (100, 24), (80, 20), (60, 12), (40, 8)] {
+            render(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn overview_narrow_opens_and_closes() {
+        let mut app = app();
+        render(&mut app, 100, 30);
+        assert_eq!(app.act.rect.width, 0, "no room to dock");
+        let key = |app: &mut App, c: KeyCode| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+        key(&mut app, KeyCode::Char('I'));
+        render(&mut app, 100, 30);
+        assert!(app.act.rect.width > 0 && app.act.focused && app.act.overlay);
+        key(&mut app, KeyCode::Esc);
+        render(&mut app, 100, 30);
+        assert_eq!(
+            app.act.rect.width, 0,
+            "esc closes the overlay: {:?}",
+            app.act
+        );
     }
 
     #[test]

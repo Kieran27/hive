@@ -286,6 +286,7 @@ pub const NAV_ACTIONS: &[(&str, &str)] = &[
     ("reload", "ctrl+r"),
     ("source_control", "g"),
     ("activity", "i"),
+    ("agents_overview", "I"),
     ("new_project", "N"),
 ];
 

@@ -42,6 +42,9 @@ pub struct SessionActivity {
     /// completion from any other thread is a subagent's.
     #[serde(default)]
     pub thread: Option<String>,
+    /// Inbox items up to this time were dismissed by the user.
+    #[serde(default)]
+    pub acked_at: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -372,6 +375,115 @@ pub fn first_line(s: &str, max: usize) -> String {
     clean(line, max)
 }
 
+// ------------------------------------------------------------------ inbox
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InboxKind {
+    /// An approval or input request: answered in the agent's terminal.
+    NeedsYou,
+    /// A subagent or turn failed (retried attempts and recovered commands
+    /// don't count).
+    Failed,
+    /// The turn finished and you haven't looked yet.
+    Done,
+}
+
+/// One thing worth your attention, at most one per session and kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxItem {
+    pub session: String,
+    pub kind: InboxKind,
+    pub text: String,
+    pub at: i64,
+    /// The subagent it's about, when it's one.
+    pub node: Option<String>,
+}
+
+/// A session's inbox items: decisions, failures since the last dismissal
+/// and an unread completion. Routine tool activity never appears.
+pub fn inbox(info: &crate::protocol::SessionInfo, a: Option<&SessionActivity>) -> Vec<InboxItem> {
+    use crate::protocol::Status;
+    let mut out = vec![];
+    let item = |kind, text: String, at, node| InboxItem {
+        session: info.id.clone(),
+        kind,
+        text,
+        at,
+        node,
+    };
+    let last = a.and_then(|a| a.last_event_at).unwrap_or(info.created_at);
+    match info.status {
+        Status::Waiting => {
+            let att = a.and_then(|a| a.attention.as_ref());
+            let text = match att {
+                Some(at) => {
+                    // The ask first: it's what a narrow panel must show.
+                    let who = at
+                        .owner
+                        .as_deref()
+                        .and_then(|k| a.and_then(|a| a.node(k)))
+                        .map(|n| format!(" · {}", n.title()))
+                        .unwrap_or_default();
+                    format!("{}{who}", at.label)
+                }
+                None => "Waiting for you".into(),
+            };
+            out.push(item(
+                InboxKind::NeedsYou,
+                text,
+                att.map(|x| x.at).unwrap_or(last),
+                att.and_then(|x| x.owner.clone()),
+            ));
+        }
+        Status::Done => {
+            let t = a.and_then(|a| a.current_turn());
+            let text = match t.and_then(|t| t.result.as_deref()) {
+                Some(r) => format!("Finished: {}", first_line(r, 80)),
+                None => "Turn complete".into(),
+            };
+            out.push(item(
+                InboxKind::Done,
+                text,
+                t.and_then(|t| t.ended_at).unwrap_or(last),
+                None,
+            ));
+        }
+        _ => {}
+    }
+    if let Some(a) = a {
+        let mut failed: Vec<(Option<&str>, i64)> = a
+            .nodes
+            .iter()
+            .filter(|n| n.outcome == Outcome::Failed && !a.superseded(&n.key))
+            .map(|n| (n, n.ended_at.unwrap_or(n.last_event_at)))
+            .filter(|(_, at)| *at > a.acked_at)
+            .map(|(n, at)| (Some(n.key.as_str()), at))
+            .collect();
+        failed.extend(
+            a.turns
+                .iter()
+                .filter(|t| t.outcome == Outcome::Failed)
+                .filter_map(|t| t.ended_at)
+                .filter(|at| *at > a.acked_at)
+                .map(|at| (None, at)),
+        );
+        failed.sort_by_key(|f| f.1);
+        if let Some(&(key, at)) = failed.last() {
+            let title = match key.and_then(|k| a.node(k)) {
+                Some(n) => n.title(),
+                None => "The turn".into(),
+            };
+            let text = if failed.len() == 1 {
+                format!("{title} failed")
+            } else {
+                format!("{} failures, latest: {title}", failed.len())
+            };
+            out.push(item(InboxKind::Failed, text, at, key.map(String::from)));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +497,99 @@ mod tests {
         assert_eq!(clean("  \u{7}x ", 9), "x");
         assert_eq!(clean("日本語のテキスト", 4), "日本語…");
         assert_eq!(first_line("\n\n  hello\nworld", 20), "hello");
+    }
+
+    fn info(status: crate::protocol::Status) -> crate::protocol::SessionInfo {
+        crate::protocol::SessionInfo {
+            id: "s".into(),
+            project: "p".into(),
+            worktree: "/w".into(),
+            kind: crate::protocol::SessionKind::Codex,
+            title: "t".into(),
+            cwd: "/w".into(),
+            status,
+            alive: true,
+            exit_code: None,
+            ports: vec![],
+            agent_session: None,
+            created_at: 1,
+            last_prompt: None,
+        }
+    }
+
+    fn failed(key: &str, at: i64) -> TaskNode {
+        TaskNode {
+            key: key.into(),
+            turn: "T".into(),
+            label: Some(format!("task {key}")),
+            outcome: Outcome::Failed,
+            ended_at: Some(at),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn inbox_items() {
+        use crate::protocol::Status;
+        let mut a = SessionActivity::new("s", "codex");
+        a.turns.push(Turn {
+            id: "T".into(),
+            outcome: Outcome::Complete,
+            ended_at: Some(50),
+            result: Some("All done\nmore".into()),
+            ..Default::default()
+        });
+        // Working, nothing failed: nothing needs you.
+        assert!(inbox(&info(Status::Working), Some(&a)).is_empty());
+        // A recovered command is only a log line, never an item.
+        a.last_failure = Some(ActivityEntry {
+            at: 9,
+            kind: EntryKind::Failed,
+            text: "Running npm test failed".into(),
+            node: None,
+        });
+        assert!(inbox(&info(Status::Working), Some(&a)).is_empty());
+
+        // Two failures (one retried, so it doesn't count) → one item.
+        a.nodes.push(failed("k1", 10));
+        a.nodes.push(failed("k2", 20));
+        a.nodes.push(failed("k3", 30));
+        a.nodes.push(TaskNode {
+            key: "k4".into(),
+            turn: "T".into(),
+            retry_of: Some("k3".into()),
+            outcome: Outcome::Complete,
+            ..Default::default()
+        });
+        let items = inbox(&info(Status::Done), Some(&a));
+        let kinds: Vec<InboxKind> = items.iter().map(|i| i.kind).collect();
+        assert_eq!(kinds, vec![InboxKind::Done, InboxKind::Failed]);
+        assert_eq!(items[0].text, "Finished: All done");
+        assert_eq!(items[0].at, 50);
+        assert_eq!(items[1].text, "2 failures, latest: task k2");
+        assert_eq!((items[1].at, items[1].node.as_deref()), (20, Some("k2")));
+
+        // Dismissed up to the latest: gone; a newer one comes back alone.
+        a.acked_at = 20;
+        assert!(inbox(&info(Status::Idle), Some(&a)).is_empty());
+        a.nodes.push(failed("k5", 40));
+        let items = inbox(&info(Status::Idle), Some(&a));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "task k5 failed");
+
+        // A decision names the subagent that asked.
+        a.attention = Some(Attention {
+            kind: AttentionKind::Permission,
+            label: "Approve: Running git stash".into(),
+            owner: Some("k5".into()),
+            at: 45,
+        });
+        let items = inbox(&info(Status::Waiting), Some(&a));
+        assert_eq!(items[0].kind, InboxKind::NeedsYou);
+        assert_eq!(items[0].text, "Approve: Running git stash · task k5");
+        assert_eq!(items[0].node.as_deref(), Some("k5"));
+        // No hook data (e.g. Codex without hooks): status alone still counts.
+        let items = inbox(&info(Status::Waiting), None);
+        assert_eq!(items[0].text, "Waiting for you");
     }
 }
