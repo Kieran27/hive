@@ -38,6 +38,10 @@ pub struct SessionActivity {
     pub last_failure: Option<ActivityEntry>,
     /// Loaded from disk after a daemon restart; running work is unconfirmed.
     pub restored: bool,
+    /// The main agent's provider thread (Codex), once observed. A turn
+    /// completion from any other thread is a subagent's.
+    #[serde(default)]
+    pub thread: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -158,6 +162,12 @@ pub struct TaskNode {
     pub retry_of: Option<String>,
     /// The spawn call returned while the task keeps running.
     pub background: bool,
+    /// Codex's agent path ("/root/api_check"): names it exactly before its id is known.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Codex's nickname for the agent, when it gave one.
+    #[serde(default)]
+    pub nickname: Option<String>,
 }
 
 impl TaskNode {

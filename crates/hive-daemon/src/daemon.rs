@@ -67,6 +67,9 @@ pub struct Daemon {
     activity: Mutex<ActivityState>,
     /// Whether the configured codex supports hooks: (cmd, supported).
     codex_hooks: Mutex<Option<(String, bool)>>,
+    /// Codex child agent id → the identity its transcript header records
+    /// (None: unreadable). Read once per child.
+    codex_meta: Mutex<HashMap<String, Option<serde_json::Value>>>,
 }
 
 impl Daemon {
@@ -86,6 +89,7 @@ impl Daemon {
             git_lock: tokio::sync::Mutex::new(()),
             activity: Mutex::new(ActivityState::default()),
             codex_hooks: Mutex::new(None),
+            codex_meta: Mutex::new(HashMap::new()),
         })
     }
 
@@ -291,6 +295,8 @@ impl Daemon {
             .or_insert_with(|| SessionActivity::new(&info.id, provider));
         a.support = support;
         a.restored = false;
+        // A resumed Codex keeps its thread; anything else reports in later.
+        a.thread = info.agent_session.clone().filter(|_| provider == "codex");
         Self::mark_activity(&mut act, &info.id, vec![]);
     }
 
@@ -309,6 +315,38 @@ impl Daemon {
             },
         );
         Self::mark_activity(&mut act, &n.session, entries);
+    }
+
+    /// A Codex hook fired inside a subagent: attach that child's own
+    /// identity (path, nickname, role) as `hive_meta`, from the header of
+    /// the transcript the hook names. Nothing else is read from it.
+    fn codex_child_meta(&self, payload: &mut serde_json::Value) {
+        let Some(agent) = payload.get("agent_id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let agent = agent.to_string();
+        let path = ["agent_transcript_path", "transcript_path"]
+            .iter()
+            .find_map(|k| payload.get(*k).and_then(|v| v.as_str()))
+            .map(PathBuf::from);
+        let meta = {
+            let mut cache = self.codex_meta.lock().unwrap();
+            if !cache.contains_key(&agent) {
+                if cache.len() > 512 {
+                    cache.clear();
+                }
+                let m = path.and_then(|p| activity::codex_transcript_meta(&p, &agent));
+                // Unreadable now may be readable on the next event.
+                if m.is_none() {
+                    return;
+                }
+                cache.insert(agent.clone(), m);
+            }
+            cache.get(&agent).cloned().flatten()
+        };
+        if let (Some(m), Some(obj)) = (meta, payload.as_object_mut()) {
+            obj.insert("hive_meta".into(), m);
+        }
     }
 
     /// The agent process ended: whatever was running is no longer observed.
@@ -903,9 +941,23 @@ impl Daemon {
     }
 
     fn notify(&self, n: Notify) {
-        let payload: serde_json::Value =
+        let mut payload: serde_json::Value =
             serde_json::from_str(&n.payload).unwrap_or(serde_json::Value::Null);
-        {
+        if n.agent == "codex" {
+            self.codex_child_meta(&mut payload);
+        }
+        // Codex runs its notify program for subagent threads too. Those say
+        // nothing about this session's status, title or resume id.
+        let child_turn = n.event == "notify"
+            && n.agent == "codex"
+            && self
+                .activity
+                .lock()
+                .unwrap()
+                .by_session
+                .get(&n.session)
+                .is_some_and(|a| activity::notify_is_child(a, &payload));
+        if !child_turn {
             let mut st = self.state.lock().unwrap();
             let Some(s) = st.sessions.iter_mut().find(|s| s.info.id == n.session) else {
                 return;

@@ -1230,6 +1230,9 @@ pub fn detail_lines(app: &App, a: &SessionActivity, key: &str, w: usize) -> Vec<
     if let Some(r) = &n.role {
         prov.push_str(&format!(" · {r}"));
     }
+    if let Some(nick) = &n.nickname {
+        prov.push_str(&format!(" · {nick}"));
+    }
     out.push(field("agent", prov));
     let parent = n
         .parent

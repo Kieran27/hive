@@ -32,14 +32,54 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn is_spawn_tool(name: &str) -> bool {
-    matches!(name, "Agent" | "Task" | "spawn_agent")
+    // Codex can put its agent tools under a namespace ("agentsspawn_agent").
+    matches!(name, "Agent" | "Task") || name.ends_with("spawn_agent")
 }
 
 fn is_wait_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "wait_agent" | "wait" | "TaskOutput" | "AgentOutputTool"
-    )
+    matches!(name, "wait" | "TaskOutput" | "AgentOutputTool") || name.ends_with("wait_agent")
+}
+
+/// An agent type worth showing. Codex reports "default" when none was asked for.
+fn role_name(r: Option<&str>) -> Option<String> {
+    r.filter(|r| !r.eq_ignore_ascii_case("default"))
+        .map(|r| clean(r, 30))
+}
+
+/// "api_investigation" → "Api investigation".
+fn humanize(name: &str) -> String {
+    let spaced: String = name
+        .chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect();
+    let t = first_line(&spaced, LABEL_MAX);
+    let mut c = t.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => t,
+    }
+}
+
+/// A tool response as an object. Codex hands back its agent tools'
+/// results as JSON text.
+fn response_object(resp: Option<&Value>) -> Value {
+    match resp {
+        Some(Value::String(t)) => match serde_json::from_str::<Value>(t) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => Value::String(t.clone()),
+        },
+        Some(v) => v.clone(),
+        None => Value::Null,
+    }
+}
+
+/// Whether `path` (Codex's "/root/a/b") is the agent a spawn call named.
+fn path_matches(node_path: &str, agent_path: &str) -> bool {
+    node_path == agent_path
+        || (!node_path.starts_with('/')
+            && agent_path
+                .strip_suffix(node_path)
+                .is_some_and(|rest| rest.ends_with('/')))
 }
 
 fn basename(p: &str) -> String {
@@ -91,18 +131,16 @@ fn looks_like_check(cmd: &str) -> bool {
 
 /// The task a spawn call describes: a short label and the assignment.
 fn spawn_info(input: &Value) -> (Option<String>, Option<String>, Option<String>) {
-    let assignment = s(input, "prompt")
+    let given = s(input, "prompt")
         .or_else(|| s(input, "message"))
-        .or_else(|| s(input, "task"))
-        .map(|p| clean(p, ASSIGNMENT_MAX));
+        .or_else(|| s(input, "task"));
+    let assignment = given.map(|p| clean(p, ASSIGNMENT_MAX));
     let label = s(input, "description")
-        .or_else(|| s(input, "task_name"))
         .or_else(|| s(input, "name"))
         .map(|d| first_line(d, LABEL_MAX))
-        .or_else(|| assignment.as_deref().map(|a| first_line(a, LABEL_MAX)));
-    let role = s(input, "subagent_type")
-        .or_else(|| s(input, "agent_type"))
-        .map(|r| clean(r, 30));
+        .or_else(|| s(input, "task_name").map(humanize))
+        .or_else(|| given.map(|a| first_line(a, LABEL_MAX)));
+    let role = role_name(s(input, "subagent_type").or_else(|| s(input, "agent_type")));
     (label, role, assignment)
 }
 
@@ -339,12 +377,53 @@ impl Reducer<'_> {
             key: agent_id.to_string(),
             agent_id: Some(agent_id.to_string()),
             turn,
-            role: role.map(|r| clean(r, 30)),
+            role: role_name(role),
             last_event_at: self.at,
             ..Default::default()
         });
         self.trim_nodes();
         self.a.nodes.len() - 1
+    }
+
+    /// Codex's own record of a child (`hive_meta`, read by the daemon from
+    /// the child's transcript): its path, nickname and role. The path is
+    /// what the spawn call named, so it joins the two exactly. Returns the
+    /// node's index, which a join can move.
+    fn adopt(&mut self, i: usize, agent_id: &str, p: &Value) -> usize {
+        let Some(m) = p.get("hive_meta") else {
+            return i;
+        };
+        let path = s(m, "agent_path").map(|x| clean(x, 120));
+        {
+            let n = &mut self.a.nodes[i];
+            if n.nickname.is_none() {
+                n.nickname = s(m, "nickname").map(|x| clean(x, 30));
+            }
+            if n.role.is_none() {
+                n.role = role_name(s(m, "role"));
+            }
+            if path.is_some() && !n.path.as_deref().is_some_and(|x| x.starts_with('/')) {
+                n.path = path.clone();
+            }
+            if n.call_id.is_some() {
+                return i;
+            }
+        }
+        let Some(path) = path else { return i };
+        let calls: Vec<usize> = self
+            .a
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.call_id.is_some() && n.agent_id.is_none())
+            .filter(|(_, n)| n.path.as_deref().is_some_and(|np| path_matches(np, &path)))
+            .map(|(i, _)| i)
+            .collect();
+        if calls.len() != 1 {
+            return i;
+        }
+        self.merge(calls[0], agent_id);
+        self.node_idx_by_agent(agent_id).unwrap_or(i)
     }
 
     fn trim_nodes(&mut self) {
@@ -363,6 +442,7 @@ impl Reducer<'_> {
     fn owner(&mut self, p: &Value) -> Option<String> {
         let agent_id = s(p, "agent_id")?;
         let i = self.node_for_agent(agent_id, s(p, "agent_type"));
+        let i = self.adopt(i, agent_id, p);
         Some(self.a.nodes[i].key.clone())
     }
 
@@ -577,6 +657,7 @@ impl Reducer<'_> {
                 started_at: Some(at),
                 last_event_at: at,
                 retry_of: retry_of.clone(),
+                path: s(&input, "task_name").map(|t| clean(t, 120)),
                 ..Default::default()
             });
             self.trim_nodes();
@@ -641,11 +722,36 @@ impl Reducer<'_> {
             return;
         }
         let Some(call) = use_id else { return };
-        let resp = p.get("tool_response").cloned().unwrap_or(Value::Null);
-        let agent_id = s(&resp, "agentId")
+        let resp = response_object(p.get("tool_response"));
+        let mut agent_id = s(&resp, "agentId")
             .or_else(|| s(&resp, "agent_id"))
             .map(String::from);
         let call_idx = self.node_idx_by_call(call);
+        if let Some(ci) = call_idx {
+            // Codex: the full agent path and nickname of what it started.
+            let n = &mut self.a.nodes[ci];
+            if let Some(tn) = s(&resp, "task_name") {
+                n.path = Some(clean(tn, 120));
+            }
+            if n.nickname.is_none() {
+                n.nickname = s(&resp, "nickname").map(|x| clean(x, 30));
+            }
+            if agent_id.is_none() && n.agent_id.is_none() {
+                // The child may have reported in first, under its path.
+                if let Some(np) = n.path.clone() {
+                    let hits: Vec<&TaskNode> = self
+                        .a
+                        .nodes
+                        .iter()
+                        .filter(|o| o.call_id.is_none())
+                        .filter(|o| o.path.as_deref().is_some_and(|op| path_matches(&np, op)))
+                        .collect();
+                    if hits.len() == 1 {
+                        agent_id = hits[0].agent_id.clone();
+                    }
+                }
+            }
+        }
         // Join the call with the agent it started, if both are known.
         if let (Some(ci), Some(aid)) = (call_idx, agent_id.as_deref()) {
             self.merge(ci, aid);
@@ -669,7 +775,9 @@ impl Reducer<'_> {
             return;
         }
         let status = s(&resp, "status").unwrap_or("");
-        if status == "async_launched" || status == "running" {
+        // Codex's spawn returns as soon as the child exists; it reports its
+        // own end (SubagentStop).
+        if status == "async_launched" || status == "running" || name.ends_with("spawn_agent") {
             self.a.nodes[ci].background = true;
             return;
         }
@@ -704,6 +812,10 @@ impl Reducer<'_> {
             let n = &mut self.a.nodes[ci];
             n.agent_id = Some(agent_id.to_string());
             n.role = n.role.take().or(other.role);
+            n.nickname = n.nickname.take().or(other.nickname);
+            if other.path.as_deref().is_some_and(|x| x.starts_with('/')) {
+                n.path = other.path;
+            }
             n.started_at = n.started_at.or(other.started_at);
             n.last_event_at = n.last_event_at.max(other.last_event_at);
             n.tool = other.tool.or(n.tool.take());
@@ -742,10 +854,15 @@ impl Reducer<'_> {
         let Some(agent_id) = s(p, "agent_id") else {
             return;
         };
-        let role = s(p, "agent_type");
-        if self.node_idx_by_agent(agent_id).is_some() {
+        let role = role_name(s(p, "agent_type"));
+        let role = role.as_deref();
+        let meta_path = p
+            .get("hive_meta")
+            .and_then(|m| s(m, "agent_path"))
+            .map(String::from);
+        if let Some(i) = self.node_idx_by_agent(agent_id) {
             // Seen already (duplicate, or its events arrived first).
-            let i = self.node_idx_by_agent(agent_id).unwrap();
+            let i = self.adopt(i, agent_id, p);
             let n = &mut self.a.nodes[i];
             n.started_at = n.started_at.or(Some(self.at));
             return;
@@ -763,18 +880,25 @@ impl Reducer<'_> {
                 (None, _) => true,
                 (Some(_), None) => false,
             })
+            // Codex names each child: only the call that named this one.
+            .filter(|(_, n)| match (&meta_path, &n.path) {
+                (Some(mp), Some(np)) => path_matches(np, mp),
+                _ => true,
+            })
             .map(|(i, _)| i)
             .collect();
         // Several unclaimed calls: the spawn result will say which one this
         // is, and "Delegated …" is already in the log.
         let pending_calls = !unclaimed.is_empty();
         if unclaimed.len() == 1 {
-            let n = &mut self.a.nodes[unclaimed[0]];
+            let i = unclaimed[0];
+            let n = &mut self.a.nodes[i];
             n.agent_id = Some(agent_id.to_string());
             if n.role.is_none() {
-                n.role = role.map(|r| clean(r, 30));
+                n.role = role.map(String::from);
             }
             n.last_event_at = self.at;
+            self.adopt(i, agent_id, p);
             return;
         }
         let turn = self.ensure_turn(s(p, "turn_id"));
@@ -783,15 +907,19 @@ impl Reducer<'_> {
             key: key.clone(),
             agent_id: Some(agent_id.to_string()),
             turn,
-            role: role.map(|r| clean(r, 30)),
+            role: role.map(String::from),
             started_at: Some(self.at),
             last_event_at: self.at,
             ..Default::default()
         });
         self.trim_nodes();
+        let i = self.a.nodes.len() - 1;
+        self.adopt(i, agent_id, p);
         if !pending_calls {
-            let title = self.a.nodes.last().unwrap().title();
-            self.log(EntryKind::Started, format!("{title} started"), Some(key));
+            if let Some(i) = self.node_idx_by_agent(agent_id) {
+                let (title, key) = (self.a.nodes[i].title(), self.a.nodes[i].key.clone());
+                self.log(EntryKind::Started, format!("{title} started"), Some(key));
+            }
         }
     }
 
@@ -800,6 +928,7 @@ impl Reducer<'_> {
             return;
         };
         let i = self.node_for_agent(agent_id, s(p, "agent_type"));
+        let i = self.adopt(i, agent_id, p);
         if let Some(m) = s(p, "last_assistant_message") {
             let n = &mut self.a.nodes[i];
             if !n.outcome.is_terminal() || n.result.is_none() {
@@ -965,6 +1094,25 @@ pub fn apply(a: &mut SessionActivity, h: Hook) -> Vec<ActivityEntry> {
     }
     // `notify` is codex's legacy turn-complete program; the rest are hooks.
     let is_hook = h.event != "notify";
+    // Codex hooks from the main agent carry its own thread as session_id
+    // (a child's carry the root's too, plus agent_id).
+    if is_hook && h.agent == "codex" && s(p, "agent_id").is_none() {
+        if let Some(t) = s(p, "session_id") {
+            a.thread = Some(t.to_string());
+        }
+    }
+    if !is_hook && notify_is_child(a, p) {
+        // A subagent finished a turn of its own: Codex runs the same notify
+        // program for every thread. It says nothing about the main agent.
+        if let Some(n) = s(p, "thread-id").and_then(|t| {
+            a.nodes
+                .iter_mut()
+                .find(|n| n.agent_id.as_deref() == Some(t))
+        }) {
+            n.last_event_at = h.at;
+        }
+        return vec![];
+    }
     if is_hook {
         a.support = Support::Live;
     } else if a.support == Support::Pending {
@@ -1016,6 +1164,24 @@ pub fn apply(a: &mut SessionActivity, h: Hook) -> Vec<ActivityEntry> {
                 .and_then(Value::as_str)
                 .map(|t| first_line(t, 80));
             let id = s(p, "turn-id");
+            if r.a.thread.is_none() {
+                r.a.thread = s(p, "thread-id").map(String::from);
+            }
+            if r.a.support == Support::Live {
+                // Hooks already report turns (Stop is authoritative). This
+                // only confirms the one it names; it never opens one.
+                if r.a.turns.last().is_some_and(|t| Some(t.id.as_str()) == id) {
+                    let payload = serde_json::json!({ "last_assistant_message": msg });
+                    r.stop(&payload);
+                }
+                let entries = std::mem::take(&mut r.entries);
+                a.history.extend(entries.iter().cloned());
+                if a.history.len() > HISTORY_MAX {
+                    let drop = a.history.len() - HISTORY_MAX;
+                    a.history.drain(..drop);
+                }
+                return entries;
+            }
             // Without hooks this is the only turn evidence codex gives.
             let last = r.a.turns.last();
             let same = last.is_some_and(|t| Some(t.id.as_str()) == id);
@@ -1040,6 +1206,64 @@ pub fn apply(a: &mut SessionActivity, h: Hook) -> Vec<ActivityEntry> {
         a.history.drain(..drop);
     }
     entries
+}
+
+/// A Codex child's identity from the first line (`session_meta`) of its
+/// own transcript: path, nickname, role and parent thread. Only when that
+/// header is the agent's (its `id` is `agent_id`). Reads at most 1 MiB.
+pub fn codex_transcript_meta(path: &std::path::Path, agent_id: &str) -> Option<Value> {
+    use std::io::{BufRead, Read};
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let mut line = String::new();
+    std::io::BufReader::new(f.take(1 << 20))
+        .read_line(&mut line)
+        .ok()?;
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let meta = match v.get("type").and_then(Value::as_str) {
+        Some("session_meta") => v.get("payload")?,
+        _ => return None,
+    };
+    if s(meta, "id") != Some(agent_id) {
+        return None;
+    }
+    let spawn = meta.pointer("/source/subagent/thread_spawn");
+    let pick = |k: &str| {
+        s(meta, k)
+            .or_else(|| spawn.and_then(|t| s(t, k)))
+            .map(|x| Value::String(clean(x, 120)))
+    };
+    let mut out = serde_json::Map::new();
+    for (k, src) in [
+        ("agent_path", "agent_path"),
+        ("nickname", "agent_nickname"),
+        ("role", "agent_role"),
+        ("parent", "parent_thread_id"),
+    ] {
+        if let Some(x) = pick(src) {
+            out.insert(k.into(), x);
+        }
+    }
+    Some(Value::Object(out))
+}
+
+/// Whether a Codex `notify` (turn complete) came from a subagent's thread
+/// rather than the main agent's. Codex gives every spawned thread the
+/// parent's notify program, and its payload has no agent marker, only the
+/// thread and turn it finished.
+pub fn notify_is_child(a: &SessionActivity, p: &Value) -> bool {
+    let thread = s(p, "thread-id");
+    if let (Some(t), Some(main)) = (thread, a.thread.as_deref()) {
+        return t != main;
+    }
+    if thread.is_some_and(|t| a.nodes.iter().any(|n| n.agent_id.as_deref() == Some(t))) {
+        return true;
+    }
+    // Hooks report every main-agent turn; a turn they never named isn't one.
+    a.support == Support::Live
+        && s(p, "turn-id").is_some_and(|id| !a.turns.iter().any(|t| t.id == id))
 }
 
 impl Reducer<'_> {
@@ -1516,6 +1740,278 @@ mod tests {
         assert_eq!(t.outcome, Outcome::Complete);
         assert_eq!(t.prompt.as_deref(), Some("Use the Agent tool once"));
         assert!(!s.a.history.iter().any(|e| e.text.contains("/private")));
+    }
+
+    /// Codex (multi-agent v2): two named children spawned together. Each
+    /// child thread runs the parent's notify program, its hooks carry the
+    /// root's session_id plus agent_id and `agent_type: "default"`, and the
+    /// spawn result is JSON text naming the child's path, not its id.
+    fn codex_child(s: &mut Sim, event: &str, agent: &str, path: &str, extra: Value) {
+        let mut p = json!({"session_id":"root","turn_id":format!("t-{agent}"),
+            "agent_id":agent,"agent_type":"default",
+            "hive_meta":{"agent_path":path,"nickname":format!("nick-{agent}")}});
+        if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+            o.extend(e);
+        }
+        s.ev(event, p);
+    }
+
+    fn codex_two_children(s: &mut Sim) {
+        s.ev(
+            "SessionStart",
+            json!({"session_id":"root","source":"startup"}),
+        );
+        s.ev(
+            "UserPromptSubmit",
+            json!({"session_id":"root","turn_id":"T1","prompt":"Add product filters"}),
+        );
+        for (call, name, msg) in [
+            ("k1", "api_investigation", "Investigate the filter API"),
+            ("k2", "web_review", "Review the web filter UI"),
+        ] {
+            s.ev(
+                "PreToolUse",
+                json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent","tool_use_id":call,
+                       "tool_input":{"message":msg,"task_name":name}}),
+            );
+        }
+        // The second child reports in before either spawn call returns.
+        codex_child(s, "SubagentStart", "thB", "/root/web_review", json!({}));
+        codex_child(
+            s,
+            "SubagentStart",
+            "thA",
+            "/root/api_investigation",
+            json!({}),
+        );
+        for (call, path) in [
+            ("k2", "/root/web_review"),
+            ("k1", "/root/api_investigation"),
+        ] {
+            let resp = json!({"task_name":path,"nickname":"N"}).to_string();
+            s.ev(
+                "PostToolUse",
+                json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent","tool_use_id":call,
+                       "tool_response":resp}),
+            );
+        }
+        codex_child(
+            s,
+            "PreToolUse",
+            "thA",
+            "/root/api_investigation",
+            json!({"tool_name":"exec_command","tool_use_id":"e1","tool_input":{"cmd":"rg filter src"}}),
+        );
+        s.ev(
+            "PreToolUse",
+            json!({"session_id":"root","turn_id":"T1","tool_name":"wait_agent","tool_use_id":"w1","tool_input":{}}),
+        );
+    }
+
+    fn codex_notify(s: &mut Sim, thread: &str, turn: &str, msg: &str) -> Vec<ActivityEntry> {
+        s.ev(
+            "notify",
+            json!({"type":"agent-turn-complete","thread-id":thread,"turn-id":turn,
+                   "input-messages":["child assignment"],"last-assistant-message":msg}),
+        )
+    }
+
+    #[test]
+    fn codex_children_never_complete_the_parent() {
+        let mut s = Sim::new("codex");
+        codex_two_children(&mut s);
+        assert_eq!(s.a.thread.as_deref(), Some("root"));
+        assert_eq!(s.a.nodes.len(), 2, "{:#?}", s.a.nodes);
+        let a = s.a.node("call:k1").unwrap();
+        assert_eq!(a.label.as_deref(), Some("Api investigation"));
+        assert_eq!(a.agent_id.as_deref(), Some("thA"));
+        assert_eq!(a.role, None, "\"default\" isn't a role worth showing");
+        assert_eq!(a.nickname.as_deref(), Some("nick-thA"));
+        assert_eq!(a.assignment.as_deref(), Some("Investigate the filter API"));
+        assert_eq!(a.tool.as_ref().unwrap().label, "Running rg filter");
+        assert!(a.background && a.outcome == Outcome::Running);
+        assert_eq!(
+            s.a.node("call:k2").unwrap().agent_id.as_deref(),
+            Some("thB")
+        );
+
+        // Out of order: B finishes first; each child's notify fires too,
+        // and Codex may deliver one twice.
+        codex_child(
+            &mut s,
+            "SubagentStop",
+            "thB",
+            "/root/web_review",
+            json!({"last_assistant_message":"UI is consistent"}),
+        );
+        assert!(codex_notify(&mut s, "thB", "t-thB", "UI is consistent").is_empty());
+        assert!(codex_notify(&mut s, "thB", "t-thB", "UI is consistent").is_empty());
+        let t = s.a.current_turn().unwrap();
+        assert_eq!((t.id.as_str(), t.outcome), ("T1", Outcome::Running));
+        codex_notify(&mut s, "thA", "t-thA", "API is fine");
+        codex_child(
+            &mut s,
+            "SubagentStop",
+            "thA",
+            "/root/api_investigation",
+            json!({"last_assistant_message":"API is fine"}),
+        );
+        codex_child(
+            &mut s,
+            "SubagentStop",
+            "thA",
+            "/root/api_investigation",
+            json!({"last_assistant_message":"late duplicate"}),
+        );
+
+        // The parent carries on in the same turn after its children finish.
+        s.ev(
+            "PostToolUse",
+            json!({"session_id":"root","turn_id":"T1","tool_name":"wait_agent","tool_use_id":"w1"}),
+        );
+        s.ev(
+            "PreToolUse",
+            json!({"session_id":"root","turn_id":"T1","tool_name":"apply_patch","tool_use_id":"p1",
+            "tool_input":{"command":"*** Begin Patch\n*** Update File: src/filters.rs\n"}}),
+        );
+        assert_eq!(s.a.turns.len(), 1, "{:#?}", s.a.turns);
+        let t = s.a.current_turn().unwrap();
+        assert_eq!(t.outcome, Outcome::Running);
+        assert_eq!(t.result, None, "a child's answer is not the parent's");
+        let c = s.a.counts("T1", None);
+        assert_eq!((c.complete, c.running, c.failed), (2, 0, 0));
+        assert_eq!(
+            s.a.node("call:k1").unwrap().result.as_deref(),
+            Some("API is fine")
+        );
+
+        s.ev(
+            "Stop",
+            json!({"session_id":"root","turn_id":"T1","last_assistant_message":"Filters added"}),
+        );
+        codex_notify(&mut s, "root", "T1", "Filters added");
+        codex_notify(&mut s, "root", "T1", "Filters added");
+        assert_eq!(s.a.turns.len(), 1);
+        let t = s.a.current_turn().unwrap();
+        assert_eq!(
+            (t.outcome, t.result.as_deref()),
+            (Outcome::Complete, Some("Filters added"))
+        );
+        assert_eq!(s.a.thread.as_deref(), Some("root"));
+        assert_eq!(
+            s.a.history
+                .iter()
+                .filter(|e| e.text == "Turn complete")
+                .count(),
+            1,
+            "{:#?}",
+            s.a.history
+        );
+    }
+
+    #[test]
+    fn codex_child_notify_is_recognised() {
+        let mut a = SessionActivity::new("h", "codex");
+        let n = |t: &str, turn: &str| json!({"type":"agent-turn-complete","thread-id":t,"turn-id":turn});
+        // Known main thread: anything else is a child.
+        a.thread = Some("root".into());
+        assert!(!notify_is_child(&a, &n("root", "T1")));
+        assert!(notify_is_child(&a, &n("other", "T1")));
+        // Thread not known yet: a known child id, or (hooks live) a turn the
+        // hooks never named.
+        a.thread = None;
+        a.nodes.push(TaskNode {
+            key: "c".into(),
+            agent_id: Some("kid".into()),
+            ..Default::default()
+        });
+        assert!(notify_is_child(&a, &n("kid", "x")));
+        assert!(
+            !notify_is_child(&a, &n("root", "T1")),
+            "no hooks: nothing to go on"
+        );
+        a.support = Support::Live;
+        a.turns.push(Turn {
+            id: "T1".into(),
+            ..Default::default()
+        });
+        assert!(!notify_is_child(&a, &n("root", "T1")));
+        assert!(notify_is_child(&a, &n("root2", "T9")));
+    }
+
+    #[test]
+    fn codex_v1_spawn_joins_by_returned_id() {
+        // Multi-agent v1: no task name; the JSON-text result names the id.
+        // Both children start before either call returns (ambiguous until then).
+        let mut s = Sim::new("codex");
+        s.ev(
+            "UserPromptSubmit",
+            json!({"session_id":"root","turn_id":"T1","prompt":"go"}),
+        );
+        for call in ["k1", "k2"] {
+            s.ev(
+                "PreToolUse",
+                json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent",
+                "tool_use_id":call,"tool_input":{"message":format!("Task {call}\nmore detail")}}),
+            );
+        }
+        for kid in ["thB", "thA"] {
+            s.ev(
+                "SubagentStart",
+                json!({"session_id":"root","agent_id":kid,"agent_type":"default"}),
+            );
+        }
+        for (call, kid) in [("k1", "thA"), ("k2", "thB")] {
+            let resp = json!({"agent_id":kid,"nickname":"Ada"}).to_string();
+            s.ev(
+                "PostToolUse",
+                json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent",
+                "tool_use_id":call,"tool_response":resp}),
+            );
+        }
+        assert_eq!(s.a.nodes.len(), 2, "{:#?}", s.a.nodes);
+        let a = s.a.node("call:k1").unwrap();
+        assert_eq!(
+            (a.label.as_deref(), a.agent_id.as_deref()),
+            (Some("Task k1"), Some("thA"))
+        );
+        assert_eq!(
+            a.outcome,
+            Outcome::Running,
+            "spawn returning isn't the child finishing"
+        );
+        assert_eq!(a.result, None);
+        assert!(
+            !s.a.history.iter().any(|e| e.text.contains("default")),
+            "{:#?}",
+            s.a.history
+        );
+    }
+
+    #[test]
+    fn codex_transcript_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("rollout-x.jsonl");
+        let meta = json!({"timestamp":"t","type":"session_meta","payload":{
+            "id":"thA","session_id":"root","cwd":"/w","originator":"codex","cli_version":"0",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","depth":1,
+                "agent_path":"/root/api_investigation","agent_nickname":"Ada","agent_role":"explorer"}}},
+            "agent_nickname":"Ada","agent_path":"/root/api_investigation",
+            "base_instructions":{"text":"secret-ish instructions"}}});
+        std::fs::write(&f, format!("{meta}\n{{\"type\":\"response_item\"}}\n")).unwrap();
+        let m = codex_transcript_meta(&f, "thA").unwrap();
+        assert_eq!(
+            m,
+            json!({"agent_path":"/root/api_investigation","nickname":"Ada","role":"explorer","parent":"root"})
+        );
+        assert_eq!(codex_transcript_meta(&f, "someone-else"), None);
+        assert_eq!(
+            codex_transcript_meta(&dir.path().join("nope.jsonl"), "thA"),
+            None
+        );
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&other, meta.to_string()).unwrap();
+        assert_eq!(codex_transcript_meta(&other, "thA"), None);
     }
 
     #[test]
