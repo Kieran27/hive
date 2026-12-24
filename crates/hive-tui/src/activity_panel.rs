@@ -1023,19 +1023,16 @@ fn list_lines(
         }
     }
 
-    // Earlier turns that still matter.
+    // Earlier turns that still matter. (Their running subagents are
+    // listed below with this turn's.)
     if !viewing_old {
-        let running = a.earlier_running();
         let failed = a.last_failure.as_ref().filter(|f| {
             cur.and_then(|c| c.started_at)
                 .map(|s| f.at < s)
                 .unwrap_or(false)
         });
-        if running > 0 || failed.is_some() {
+        if failed.is_some() {
             let mut spans = vec![dim("earlier: ")];
-            if running > 0 {
-                spans.push(Span::raw(format!("{running} running ")));
-            }
             if let Some(f) = failed {
                 spans.push(Span::styled(
                     format!("✗ {} ", f.text),
@@ -1128,6 +1125,16 @@ fn list_lines(
             if n.background {
                 left.push(dim(" bg"));
             }
+            // Shown on the second line, where a long title can't push it out.
+            let tag = if n.resumed > 0 {
+                Some("resumed")
+            } else if row.depth == 1
+                && turn.is_some_and(|t| t.id != n.turn && n.active_turn.as_deref() != Some(&t.id))
+            {
+                Some("earlier turn")
+            } else {
+                None
+            };
             out.push((spread(left, dim(elapsed), w), Some(n.key.clone())));
             let sub = match n.outcome {
                 Outcome::Running => {
@@ -1144,9 +1151,10 @@ fn list_lines(
                     } else {
                         Style::default().fg(DIM)
                     };
+                    let tag = tag.map(|t| format!("{t} · ")).unwrap_or_default();
                     Some(Span::styled(
                         fit(
-                            &format!("{what} · {age} ago"),
+                            &format!("{tag}{what} · {age} ago"),
                             w.saturating_sub(indent.len() + 3),
                         ),
                         style,
@@ -1155,7 +1163,7 @@ fn list_lines(
                 Outcome::Failed => Some(Span::styled("failed", Style::default().fg(RED))),
                 Outcome::Cancelled => Some(Span::styled("cancelled", Style::default().fg(ACCENT))),
                 Outcome::Unconfirmed => Some(dim("unconfirmed · no longer observed")),
-                Outcome::Complete => None,
+                Outcome::Complete => tag.map(dim),
             };
             if let Some(sp) = sub {
                 out.push(plain(Line::from(vec![
@@ -1626,6 +1634,37 @@ mod tests {
         for (w, h) in [(200, 40), (120, 30), (100, 24), (80, 20), (60, 12), (40, 8)] {
             render(&mut app, w, h);
         }
+    }
+
+    #[test]
+    fn running_children_survive_a_new_prompt() {
+        let mut app = app();
+        // You send another message: t2 starts while k2 (from t1) runs on.
+        let mut a = app.activity["A"].clone();
+        a.turns.push(Turn {
+            id: "t2".into(),
+            seq: 2,
+            prompt: Some("next thing".into()),
+            started_at: Some(hive_core::now_ms() - 1_000),
+            ..Default::default()
+        });
+        app.on_server(ServerEvent::ActivityUpsert {
+            activity: a,
+            appended: vec![],
+        });
+        let keys: Vec<String> = rows(&app.act, &app.activity["A"])
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![PARENT, "k2", "k3"],
+            "running k2 (and its child) stay; done k1 doesn't"
+        );
+        let screen = render(&mut app, 200, 40).join("\n");
+        assert!(screen.contains("earlier"), "{screen}");
+        assert!(!screen.contains("No subagents this turn"));
+        assert!(!screen.contains("API investigation"));
     }
 
     #[test]

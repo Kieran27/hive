@@ -27,6 +27,10 @@ pub struct Hook<'a> {
     pub at: i64,
 }
 
+/// Without run ids, events from a finished subagent this long after its
+/// end are a new run rather than late delivery from the old one.
+const RESUME_GAP_MS: i64 = 2_000;
+
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -242,6 +246,12 @@ pub fn tool_label(name: &str, input: &Value) -> (Verb, String) {
             (Verb::Delegating, format!("Delegating {what}"))
         }
         n if is_wait_tool(n) => (Verb::Waiting, "Waiting for agents".into()),
+        n if n.ends_with("followup_task") || n.ends_with("send_input") => {
+            (Verb::Delegating, "Following up with a subagent".into())
+        }
+        n if n.ends_with("resume_agent") => (Verb::Delegating, "Resuming a subagent".into()),
+        n if n.ends_with("send_message") => (Verb::Using, "Messaging a subagent".into()),
+        n if n.ends_with("close_agent") => (Verb::Using, "Closing a subagent".into()),
         "TodoWrite" | "update_plan" => (Verb::Planning, "Updating the plan".into()),
         "SubagentHandback" | "SendMessage" => (Verb::Using, "Reporting back".into()),
         n if n.starts_with("mcp__") => {
@@ -577,7 +587,12 @@ impl Reducer<'_> {
             let id = s(p, "turn_id").filter(|id| !self.a.turns.iter().any(|t| t.id == *id));
             self.start_turn(id, None, Some(at));
         }
-        let turn_id = self.ensure_turn(s(p, "turn_id"));
+        // A child's events carry its own turn id: never the parent's turn.
+        let turn_id = if owner.is_some() {
+            self.ensure_turn(None)
+        } else {
+            self.ensure_turn(s(p, "turn_id"))
+        };
         let now = ToolNow {
             use_id: use_id.clone(),
             verb,
@@ -603,14 +618,10 @@ impl Reducer<'_> {
             }
             Some(key) => {
                 let i = self.a.nodes.iter().position(|n| &n.key == key).unwrap();
+                if !self.wake(i, p) {
+                    return; // a late event from the run that already finished
+                }
                 let n = &mut self.a.nodes[i];
-                if n.outcome.is_terminal() && n.outcome != Outcome::Unconfirmed {
-                    return;
-                }
-                if n.outcome == Outcome::Unconfirmed {
-                    n.outcome = Outcome::Running;
-                    n.ended_at = None;
-                }
                 n.tool = Some(now);
                 n.last_event_at = at;
                 push_recent(&mut n.recent, &label);
@@ -850,6 +861,66 @@ impl Reducer<'_> {
         }
     }
 
+    /// An event from inside subagent `i` that starts work. A finished one
+    /// is running again (resumed, or given a follow-up) when the event is
+    /// from a new run of it: Codex names each run (`turn_id`); otherwise it
+    /// must come well after the end, not a late delivery from the last
+    /// run. Returns whether the subagent is running.
+    fn wake(&mut self, i: usize, p: &Value) -> bool {
+        let run = s(p, "turn_id").map(String::from);
+        let n = &mut self.a.nodes[i];
+        if run.is_some() && run == n.done_run {
+            return false; // late delivery from a run that already finished
+        }
+        match n.outcome {
+            Outcome::Running => {
+                if run.is_some() {
+                    n.run = run;
+                }
+                return true;
+            }
+            Outcome::Unconfirmed => {
+                // Seen again after a restart: it's alive.
+                n.outcome = Outcome::Running;
+                n.ended_at = None;
+                n.run = run.or(n.run.take());
+                return true;
+            }
+            _ => {}
+        }
+        let new_run = match (run.as_deref(), n.run.as_deref()) {
+            (Some(now), Some(last)) => now != last,
+            _ => self.at - n.ended_at.unwrap_or(n.last_event_at) >= RESUME_GAP_MS,
+        };
+        if !new_run {
+            return false;
+        }
+        let cur = self.ensure_turn(None);
+        let at = self.at;
+        let n = &mut self.a.nodes[i];
+        n.outcome = Outcome::Running;
+        n.ended_at = None;
+        n.tool = None;
+        n.run = run;
+        n.resumed += 1;
+        n.last_event_at = at;
+        n.active_turn = (n.turn != cur).then_some(cur);
+        let (title, key) = (n.title(), n.key.clone());
+        self.log(EntryKind::Started, format!("{title} resumed"), Some(key));
+        true
+    }
+
+    /// A subagent was given input: its assignment, or a follow-up.
+    fn child_input(&mut self, p: &Value) {
+        let Some(key) = self.owner(p) else { return };
+        let Some(i) = self.a.nodes.iter().position(|n| n.key == key) else {
+            return;
+        };
+        if self.wake(i, p) {
+            self.a.nodes[i].last_event_at = self.at;
+        }
+    }
+
     fn subagent_start(&mut self, p: &Value) {
         let Some(agent_id) = s(p, "agent_id") else {
             return;
@@ -894,6 +965,7 @@ impl Reducer<'_> {
             let i = unclaimed[0];
             let n = &mut self.a.nodes[i];
             n.agent_id = Some(agent_id.to_string());
+            n.run = s(p, "turn_id").map(String::from).or(n.run.take());
             if n.role.is_none() {
                 n.role = role.map(String::from);
             }
@@ -901,12 +973,13 @@ impl Reducer<'_> {
             self.adopt(i, agent_id, p);
             return;
         }
-        let turn = self.ensure_turn(s(p, "turn_id"));
+        let turn = self.ensure_turn(None);
         let key = agent_id.to_string();
         self.a.nodes.push(TaskNode {
             key: key.clone(),
             agent_id: Some(agent_id.to_string()),
             turn,
+            run: s(p, "turn_id").map(String::from),
             role: role.map(String::from),
             started_at: Some(self.at),
             last_event_at: self.at,
@@ -929,6 +1002,14 @@ impl Reducer<'_> {
         };
         let i = self.node_for_agent(agent_id, s(p, "agent_type"));
         let i = self.adopt(i, agent_id, p);
+        if let Some(t) = s(p, "turn_id") {
+            if self.a.nodes[i].done_run.as_deref() == Some(t) {
+                return; // that run already ended (a repeat, or late)
+            }
+            // A stop for a run we never saw start (its first events were
+            // missed): that run happened.
+            self.wake(i, p);
+        }
         if let Some(m) = s(p, "last_assistant_message") {
             let n = &mut self.a.nodes[i];
             if !n.outcome.is_terminal() || n.result.is_none() {
@@ -938,10 +1019,20 @@ impl Reducer<'_> {
         let key = self.a.nodes[i].key.clone();
         self.clear_attention_for(Some(&key));
         self.finish_node(i, Outcome::Complete, "");
+        let n = &mut self.a.nodes[i];
+        if n.run.is_some() {
+            n.done_run = n.run.clone();
+        }
     }
 
     fn permission(&mut self, p: &Value, kind: AttentionKind, label: String) {
         let owner = self.owner(p);
+        if let Some(i) = owner
+            .as_ref()
+            .and_then(|k| self.a.nodes.iter().position(|n| &n.key == k))
+        {
+            self.wake(i, p);
+        }
         let who = owner
             .as_ref()
             .and_then(|k| self.a.node(k))
@@ -1128,6 +1219,9 @@ pub fn apply(a: &mut SessionActivity, h: Hook) -> Vec<ActivityEntry> {
         entries: vec![],
     };
     match h.event {
+        // Codex fires these inside each child too: the child being given
+        // work (its assignment or a follow-up), never a prompt of yours.
+        "UserPromptSubmit" if s(p, "agent_id").is_some() => r.child_input(p),
         "UserPromptSubmit" => r.prompt(p),
         "PreToolUse" => r.tool_start(p),
         "PostToolUse" => r.tool_end(p, false),
@@ -1153,6 +1247,7 @@ pub fn apply(a: &mut SessionActivity, h: Hook) -> Vec<ActivityEntry> {
             }
             _ => {}
         },
+        "Stop" if s(p, "agent_id").is_some() => r.subagent_stop(p),
         "Stop" => r.stop(p),
         "Interrupt" => r.interrupt(),
         "notify" if s(p, "type") == Some("agent-turn-complete") => {
@@ -1907,6 +2002,237 @@ mod tests {
             "{:#?}",
             s.a.history
         );
+    }
+
+    /// Codex: a background child outlives the turn that spawned it, then
+    /// finishes, then is given a follow-up and runs again. Each child run
+    /// fires UserPromptSubmit / tools / SubagentStop with agent_id and the
+    /// child's own turn_id (and the root session_id).
+    #[test]
+    fn codex_long_running_and_resumed_children() {
+        let mut s = Sim::new("codex");
+        let kid = |s: &mut Sim, ev: &str, run: &str, extra: Value| {
+            let mut p =
+                json!({"session_id":"root","turn_id":run,"agent_id":"thA","agent_type":"default"});
+            if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            s.ev(ev, p)
+        };
+        s.ev(
+            "SessionStart",
+            json!({"session_id":"root","source":"startup"}),
+        );
+        s.ev(
+            "UserPromptSubmit",
+            json!({"session_id":"root","turn_id":"T1","prompt":"Profile search"}),
+        );
+        s.ev(
+            "PreToolUse",
+            json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent","tool_use_id":"k1",
+            "tool_input":{"message":"Profile the ranking query","task_name":"query_profiling"}}),
+        );
+        s.ev(
+            "PostToolUse",
+            json!({"session_id":"root","turn_id":"T1","tool_name":"spawn_agent","tool_use_id":"k1",
+            "tool_response":json!({"agent_id":"thA","nickname":"Ada"}).to_string()}),
+        );
+        kid(&mut s, "SubagentStart", "c1", json!({}));
+        // The child receives its assignment: not a prompt of yours.
+        kid(
+            &mut s,
+            "UserPromptSubmit",
+            "c1",
+            json!({"prompt":"Profile the ranking query"}),
+        );
+        kid(
+            &mut s,
+            "PreToolUse",
+            "c1",
+            json!({"tool_name":"exec_command","tool_use_id":"e1","tool_input":{"cmd":"cargo bench"}}),
+        );
+        assert_eq!(
+            s.a.turns.len(),
+            1,
+            "child events never open parent turns: {:#?}",
+            s.a.turns
+        );
+        s.ev("Stop", json!({"session_id":"root","turn_id":"T1","last_assistant_message":"Started profiling"}));
+
+        // You send another message while it keeps working.
+        s.ev(
+            "UserPromptSubmit",
+            json!({"session_id":"root","turn_id":"T2","prompt":"Meanwhile, fix the typo"}),
+        );
+        kid(
+            &mut s,
+            "PostToolUse",
+            "c1",
+            json!({"tool_name":"exec_command","tool_use_id":"e1"}),
+        );
+        kid(
+            &mut s,
+            "PreToolUse",
+            "c1",
+            json!({"tool_name":"exec_command","tool_use_id":"e2","tool_input":{"cmd":"cargo bench --bench rank"}}),
+        );
+        assert_eq!(s.a.turns.len(), 2, "{:#?}", s.a.turns);
+        let t2: Vec<&str> =
+            s.a.children("T2", None)
+                .iter()
+                .map(|n| n.key.as_str())
+                .collect();
+        assert_eq!(
+            t2,
+            vec!["call:k1"],
+            "running children show whatever turn spawned them"
+        );
+        assert_eq!(s.a.counts("T2", None).running, 1);
+        assert_eq!(
+            s.a.node("call:k1").unwrap().tool.as_ref().unwrap().label,
+            "Running cargo bench"
+        );
+
+        // It finishes during T2: still listed there, complete.
+        kid(
+            &mut s,
+            "SubagentStop",
+            "c1",
+            json!({"last_assistant_message":"p99 is 40ms"}),
+        );
+        let c = s.a.counts("T2", None);
+        assert_eq!((c.complete, c.running), (1, 0));
+        // Late delivery from that finished run doesn't revive it.
+        kid(
+            &mut s,
+            "PostToolUse",
+            "c1",
+            json!({"tool_name":"exec_command","tool_use_id":"e2"}),
+        );
+        kid(
+            &mut s,
+            "PreToolUse",
+            "c1",
+            json!({"tool_name":"exec_command","tool_use_id":"e3","tool_input":{"cmd":"ls"}}),
+        );
+        assert_eq!(s.a.node("call:k1").unwrap().outcome, Outcome::Complete);
+        s.ev(
+            "Stop",
+            json!({"session_id":"root","turn_id":"T2","last_assistant_message":"Typo fixed"}),
+        );
+
+        // T3: you ask for a follow-up; the parent sends it; the child runs again.
+        s.ev(
+            "UserPromptSubmit",
+            json!({"session_id":"root","turn_id":"T3","prompt":"Ask it to check p999"}),
+        );
+        s.ev("PreToolUse", json!({"session_id":"root","turn_id":"T3","tool_name":"followup_task","tool_use_id":"f1",
+            "tool_input":{"target":"query_profiling","message":"Check p999 too"}}));
+        assert_eq!(
+            s.a.current_turn().unwrap().tools.last().unwrap().label,
+            "Following up with a subagent"
+        );
+        kid(
+            &mut s,
+            "UserPromptSubmit",
+            "c2",
+            json!({"prompt":"Check p999 too"}),
+        );
+        let n = s.a.node("call:k1").unwrap();
+        assert_eq!(
+            (n.outcome, n.resumed, n.active_turn.as_deref()),
+            (Outcome::Running, 1, Some("T3"))
+        );
+        assert!(s
+            .a
+            .history
+            .iter()
+            .any(|e| e.text == "Query profiling resumed"));
+        kid(
+            &mut s,
+            "PreToolUse",
+            "c2",
+            json!({"tool_name":"exec_command","tool_use_id":"e4","tool_input":{"cmd":"cargo bench"}}),
+        );
+        // A duplicate stop of the old run changes nothing.
+        kid(
+            &mut s,
+            "SubagentStop",
+            "c1",
+            json!({"last_assistant_message":"p99 is 40ms"}),
+        );
+        assert_eq!(s.a.node("call:k1").unwrap().outcome, Outcome::Running);
+        assert_eq!(s.a.counts("T3", None).running, 1);
+        kid(
+            &mut s,
+            "SubagentStop",
+            "c2",
+            json!({"last_assistant_message":"p999 is 90ms"}),
+        );
+        kid(
+            &mut s,
+            "SubagentStop",
+            "c2",
+            json!({"last_assistant_message":"p999 is 90ms"}),
+        );
+        let n = s.a.node("call:k1").unwrap();
+        assert_eq!(
+            (n.outcome, n.result.as_deref()),
+            (Outcome::Complete, Some("p999 is 90ms"))
+        );
+        assert_eq!(
+            s.a.counts("T3", None).complete,
+            1,
+            "counted where it last ran"
+        );
+        assert_eq!(
+            s.a.counts("T1", None).complete,
+            1,
+            "and where it was spawned"
+        );
+        assert_eq!(s.a.turns.len(), 3);
+        assert_eq!(
+            s.a.history
+                .iter()
+                .filter(|e| e.text == "Query profiling finished")
+                .count(),
+            2,
+            "one per run: {:#?}",
+            s.a.history
+        );
+
+        // A stop for a run whose start was missed still records that run.
+        kid(
+            &mut s,
+            "SubagentStop",
+            "c3",
+            json!({"last_assistant_message":"p50 too"}),
+        );
+        let n = s.a.node("call:k1").unwrap();
+        assert_eq!((n.resumed, n.result.as_deref()), (2, Some("p50 too")));
+        assert_eq!(n.outcome, Outcome::Complete);
+    }
+
+    #[test]
+    fn claude_resumed_child_without_run_ids() {
+        // Claude: no per-run id; a late delivery right after the stop is
+        // the old run, events well after it are a new one.
+        let mut s = Sim::new("claude");
+        s.prompt("go");
+        s.spawn("c1", "Investigate", "Explore");
+        s.ev(
+            "SubagentStart",
+            json!({"session_id":"S","agent_id":"a1","agent_type":"Explore"}),
+        );
+        s.ev("SubagentStop", json!({"session_id":"S","agent_id":"a1","agent_type":"Explore","last_assistant_message":"done"}));
+        s.t -= 900; // arrives 100ms after the stop
+        s.ev("PreToolUse", json!({"session_id":"S","agent_id":"a1","tool_name":"Read","tool_use_id":"r1","tool_input":{"file_path":"/x/a.rs"}}));
+        assert_eq!(s.a.node("call:c1").unwrap().outcome, Outcome::Complete);
+        s.t += 10_000;
+        s.ev("PreToolUse", json!({"session_id":"S","agent_id":"a1","tool_name":"Read","tool_use_id":"r2","tool_input":{"file_path":"/x/b.rs"}}));
+        let n = s.a.node("call:c1").unwrap();
+        assert_eq!((n.outcome, n.resumed), (Outcome::Running, 1));
+        assert_eq!(n.tool.as_ref().unwrap().label, "Reading b.rs");
     }
 
     #[test]

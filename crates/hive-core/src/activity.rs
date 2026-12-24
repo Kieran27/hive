@@ -171,6 +171,20 @@ pub struct TaskNode {
     /// Codex's nickname for the agent, when it gave one.
     #[serde(default)]
     pub nickname: Option<String>,
+    /// The main agent's turn it was last active in, when that isn't the
+    /// one that spawned it (it was resumed or followed up later).
+    #[serde(default)]
+    pub active_turn: Option<String>,
+    /// The child's own current turn id (Codex), to tell a resumed run from
+    /// late events of the one that finished.
+    #[serde(default)]
+    pub run: Option<String>,
+    /// The last run that finished: its late events are ignored.
+    #[serde(default)]
+    pub done_run: Option<String>,
+    /// Times it was resumed after finishing.
+    #[serde(default)]
+    pub resumed: u32,
 }
 
 impl TaskNode {
@@ -260,10 +274,23 @@ impl SessionActivity {
     }
 
     /// Children of `parent` (None = main agent) in `turn`, retries folded.
+    /// For the current turn that includes every subagent still running,
+    /// whichever turn spawned it, any that finished during this turn, and
+    /// any resumed in it.
     pub fn children(&self, turn: &str, parent: Option<&str>) -> Vec<&TaskNode> {
+        let cur = self.current_turn().filter(|t| t.id == turn);
+        let since = cur.and_then(|t| t.started_at);
         self.nodes
             .iter()
-            .filter(|n| n.turn == turn && n.parent.as_deref() == parent)
+            .filter(|n| n.parent.as_deref() == parent)
+            .filter(|n| {
+                n.turn == turn
+                    || n.active_turn.as_deref() == Some(turn)
+                    || (cur.is_some()
+                        && parent.is_none()
+                        && (n.outcome == Outcome::Running
+                            || n.ended_at.zip(since).is_some_and(|(e, s)| e >= s)))
+            })
             .filter(|n| !self.superseded(&n.key))
             .collect()
     }
@@ -292,12 +319,14 @@ impl SessionActivity {
         c
     }
 
-    /// Top-level tasks from earlier turns that are still running.
+    /// Top-level tasks from earlier turns that are still running (they
+    /// also show, and count, in the current turn).
     pub fn earlier_running(&self) -> usize {
         let cur = self.current_turn().map(|t| t.id.as_str());
         self.nodes
             .iter()
             .filter(|n| Some(n.turn.as_str()) != cur && n.parent.is_none())
+            .filter(|n| n.active_turn.as_deref() != cur)
             .filter(|n| n.outcome == Outcome::Running && !self.superseded(&n.key))
             .count()
     }
